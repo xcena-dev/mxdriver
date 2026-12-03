@@ -10,6 +10,89 @@ enum {
 	MXDMA_PAGE_MODE_MULTI,
 };
 
+#define HMBOX_UPDATE_BITMASK	(1ull << 18)
+
+typedef union {
+	struct {
+		uint8_t index :7;
+		uint8_t phase :1;
+	};
+	uint8_t full;
+} mbox_index_t;
+
+typedef union {
+	struct {
+		uint64_t mid : 8;
+		uint64_t ctx_base : 16;
+		uint64_t data_base : 16;
+		uint64_t q_size : 4;
+		uint64_t data_size : 4;
+		uint64_t tail : 8;
+		uint64_t head : 8;
+	};
+	uint64_t u64;
+} mbox_context_t;
+
+struct mx_mbox {
+	uint64_t r_ctx_addr;
+	uint64_t w_ctx_addr;
+	uint64_t data_addr;
+	mbox_context_t ctx;
+	uint32_t depth;
+};
+
+static uint32_t get_free_space(struct mx_mbox *mbox)
+{
+	mbox_index_t head, tail;
+
+	head.full = mbox->ctx.head;
+	tail.full = mbox->ctx.tail;
+
+	return head.index - tail.index + mbox->depth * (1 - (head.phase ^ tail.phase));
+}
+
+static uint32_t get_pending_count(struct mx_mbox *mbox)
+{
+	mbox_index_t head, tail;
+
+	head.full = mbox->ctx.head;
+	tail.full = mbox->ctx.tail;
+
+	return tail.index - head.index + mbox->depth * (head.phase ^ tail.phase);
+}
+
+static uint8_t get_next_index(uint8_t _index, uint32_t count, uint32_t depth)
+{
+	mbox_index_t last, next;
+
+	last.full = _index;
+	next.full = _index;
+
+	next.index = (next.index + count) & (depth - 1);
+	if (count && (next.index <= last.index))
+		next.phase ^= 1;
+
+	return next.full;
+}
+
+static uint32_t get_data_offset(uint8_t _db)
+{
+	mbox_index_t db;
+
+	db.full = _db;
+
+	return sizeof(uint64_t) * db.index;
+}
+
+static void mx_mbox_init(struct mx_mbox *mbox, uint64_t ctx_addr, uint64_t data_addr, uint64_t ctx)
+{
+	mbox->ctx.u64 = ctx;
+	mbox->r_ctx_addr = ctx_addr;
+	mbox->w_ctx_addr = ctx_addr | HMBOX_UPDATE_BITMASK;
+	mbox->data_addr = data_addr + sizeof(uint64_t) * mbox->ctx.data_base;
+	mbox->depth = BIT(mbox->ctx.q_size);
+}
+
 struct mx_queue_v1 {
 	struct mx_queue common;
 	struct mx_mbox sq_mbox;
@@ -229,24 +312,6 @@ static void *create_mx_command_sg(struct mx_pci_dev *mx_pdev, struct mx_transfer
 	return (void*)comm;
 }
 
-static void *create_mx_command_ctrl(struct mx_transfer *transfer, int opcode)
-{
-	struct mx_command *comm;
-	int ret;
-
-	comm = alloc_mx_command(transfer, opcode);
-	if (!comm) {
-		pr_warn("Failed to allocate mx_command\n");
-		return ERR_PTR(-ENOMEM);
-	}
-
-	ret = mx_fill_ctrl_doorbell(transfer, &comm->doorbell_value);
-	if (ret)
-		return ERR_PTR(ret);
-
-	return (void*)comm;
-}
-
 static void *create_mx_command_passthru(struct mx_transfer *transfer, int subopcode)
 {
 	struct mx_command *comm = (struct mx_command *)transfer->cmd_inline;
@@ -340,6 +405,5 @@ void register_mx_ops_v1(struct mx_operations *ops)
 	ops->release_queue = release_mx_queue;
 	ops->free_queue = free_mx_queue;
 	ops->create_command_sg = create_mx_command_sg;
-	ops->create_command_ctrl = create_mx_command_ctrl;
 	ops->create_command_passthru = create_mx_command_passthru;
 }

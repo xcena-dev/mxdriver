@@ -33,11 +33,6 @@
 	{ 3, "ZOMBIE"         }
 
 #define mx_dma_ioctl_nr_names		\
-	{ 1,  "REGISTER_MBOX"      },	\
-	{ 2,  "INIT_MBOX"          },	\
-	{ 3,  "SEND_CMD_WITH_DATA" },	\
-	{ 4,  "RECV_CMDS"          },	\
-	{ 5,  "SEND_CMDS"          },	\
 	{ 6,  "READ_DATA"          },	\
 	{ 7,  "WRITE_DATA"         },	\
 	{ 8,  "PASSTHRU_CMD"       },	\
@@ -83,88 +78,6 @@ TRACE_EVENT(mx_dma_ioctl_exit,
 		__print_symbolic(__entry->nr, mx_dma_ioctl_nr_names),
 		__entry->ret)
 );
-
-DECLARE_EVENT_CLASS(mx_dma_xfer_enter_class,
-	TP_PROTO(int dev_id, u32 qid, int opcode, size_t size, u64 dev_addr, bool nowait),
-	TP_ARGS(dev_id, qid, opcode, size, dev_addr, nowait),
-	TP_STRUCT__entry(
-		__field(int, dev_id)
-		__field(u32, qid)
-		__field(int, opcode)
-		__field(size_t, size)
-		__field(u64, dev_addr)
-		__field(bool, nowait)
-	),
-	TP_fast_assign(
-		__entry->dev_id = dev_id;
-		__entry->qid = qid;
-		__entry->opcode = opcode;
-		__entry->size = size;
-		__entry->dev_addr = dev_addr;
-		__entry->nowait = nowait;
-	),
-	TP_printk("dev=%d qid=%u op=%s size=%zu dev_addr=0x%llx nowait=%d",
-		__entry->dev_id,
-		__entry->qid,
-		__print_symbolic(__entry->opcode, mx_dma_opcode_names),
-		__entry->size,
-		__entry->dev_addr,
-		__entry->nowait)
-);
-
-DEFINE_EVENT(mx_dma_xfer_enter_class, mx_dma_ctrl_read_enter,
-	TP_PROTO(int dev_id, u32 qid, int opcode, size_t size, u64 dev_addr, bool nowait),
-	TP_ARGS(dev_id, qid, opcode, size, dev_addr, nowait));
-
-DEFINE_EVENT(mx_dma_xfer_enter_class, mx_dma_ctrl_write_enter,
-	TP_PROTO(int dev_id, u32 qid, int opcode, size_t size, u64 dev_addr, bool nowait),
-	TP_ARGS(dev_id, qid, opcode, size, dev_addr, nowait));
-
-DEFINE_EVENT(mx_dma_xfer_enter_class, mx_dma_data_read_enter,
-	TP_PROTO(int dev_id, u32 qid, int opcode, size_t size, u64 dev_addr, bool nowait),
-	TP_ARGS(dev_id, qid, opcode, size, dev_addr, nowait));
-
-DEFINE_EVENT(mx_dma_xfer_enter_class, mx_dma_data_write_enter,
-	TP_PROTO(int dev_id, u32 qid, int opcode, size_t size, u64 dev_addr, bool nowait),
-	TP_ARGS(dev_id, qid, opcode, size, dev_addr, nowait));
-
-DECLARE_EVENT_CLASS(mx_dma_xfer_exit_class,
-	TP_PROTO(int dev_id, u32 qid, int opcode, ssize_t ret),
-	TP_ARGS(dev_id, qid, opcode, ret),
-	TP_STRUCT__entry(
-		__field(int, dev_id)
-		__field(u32, qid)
-		__field(int, opcode)
-		__field(ssize_t, ret)
-	),
-	TP_fast_assign(
-		__entry->dev_id = dev_id;
-		__entry->qid = qid;
-		__entry->opcode = opcode;
-		__entry->ret = ret;
-	),
-	TP_printk("dev=%d qid=%u op=%s ret=%zd",
-		__entry->dev_id,
-		__entry->qid,
-		__print_symbolic(__entry->opcode, mx_dma_opcode_names),
-		__entry->ret)
-);
-
-DEFINE_EVENT(mx_dma_xfer_exit_class, mx_dma_ctrl_read_exit,
-	TP_PROTO(int dev_id, u32 qid, int opcode, ssize_t ret),
-	TP_ARGS(dev_id, qid, opcode, ret));
-
-DEFINE_EVENT(mx_dma_xfer_exit_class, mx_dma_ctrl_write_exit,
-	TP_PROTO(int dev_id, u32 qid, int opcode, ssize_t ret),
-	TP_ARGS(dev_id, qid, opcode, ret));
-
-DEFINE_EVENT(mx_dma_xfer_exit_class, mx_dma_data_read_exit,
-	TP_PROTO(int dev_id, u32 qid, int opcode, ssize_t ret),
-	TP_ARGS(dev_id, qid, opcode, ret));
-
-DEFINE_EVENT(mx_dma_xfer_exit_class, mx_dma_data_write_exit,
-	TP_PROTO(int dev_id, u32 qid, int opcode, ssize_t ret),
-	TP_ARGS(dev_id, qid, opcode, ret));
 
 TRACE_EVENT(mx_dma_xfer_enqueue,
 	TP_PROTO(int dev_id, u32 xfer_id, int opcode, int dir, size_t size,

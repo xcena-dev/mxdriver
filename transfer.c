@@ -400,25 +400,18 @@ static bool mx_transfer_remove_from_sq(struct mx_queue *queue, struct mx_transfe
 }
 
 static void mx_transfer_destroy_sg(struct mx_pci_dev *mx_pdev, struct mx_transfer *transfer);
-static int mx_transfer_destroy_ctrl(struct mx_transfer *transfer);
 
 static ssize_t mx_transfer_teardown_done(struct mx_pci_dev *mx_pdev, struct mx_transfer *transfer)
 {
 	ssize_t size = transfer->size;
 
-	if (transfer->is_sg)
-		mx_transfer_destroy_sg(mx_pdev, transfer);
-	else
-		mx_transfer_destroy_ctrl(transfer);
+	mx_transfer_destroy_sg(mx_pdev, transfer);
 	return size;
 }
 
 static void mx_transfer_teardown_recovered(struct mx_pci_dev *mx_pdev, struct mx_transfer *transfer)
 {
-	if (transfer->is_sg)
-		mx_transfer_destroy_sg(mx_pdev, transfer);
-	else
-		release_mx_transfer(transfer);
+	mx_transfer_destroy_sg(mx_pdev, transfer);
 }
 
 static ssize_t mx_transfer_wait(struct mx_pci_dev *mx_pdev, struct mx_transfer *transfer)
@@ -431,6 +424,8 @@ static ssize_t mx_transfer_wait(struct mx_pci_dev *mx_pdev, struct mx_transfer *
 	unsigned int wait_ms = READ_ONCE(timeout_ms);
 	unsigned int mult = lv_on ?
 		clamp(READ_ONCE(mx_pdev->liveness_max_mult), 1u, LIVENESS_MAX_MULT_CEIL) : 1;
+
+	WARN_ON_ONCE(!transfer->is_sg);
 
 	{
 		unsigned int chunk_ms = lv_on ?
@@ -673,74 +668,6 @@ static ssize_t mx_transfer_submit_sg_split(struct mx_file_ctx *ctx,
 	return ret;
 }
 
-static int mx_transfer_init_ctrl(struct mx_file_ctx *ctx,
-		struct mx_pci_dev *mx_pdev, struct mx_transfer *transfer, int opcode)
-{
-	int ret = mx_lease_transfer_get(ctx, transfer);
-
-	if (ret)
-		return ret;
-	transfer->command = mx_pdev->ops.create_command_ctrl(transfer, opcode);
-	if (IS_ERR_OR_NULL(transfer->command)) {
-		int ret = transfer->command ? PTR_ERR(transfer->command) : -ENOMEM;
-
-		transfer->command = NULL;
-		return ret;
-	}
-
-	transfer->mx_pdev = mx_pdev;
-	transfer->is_sg = false;
-	INIT_WORK(&transfer->work, mx_transfer_wait_work);
-
-	return 0;
-}
-
-static int mx_transfer_destroy_ctrl(struct mx_transfer *transfer)
-{
-	int ret = 0;
-
-	if (transfer->dir == DMA_FROM_DEVICE) {
-		if (access_ok(transfer->user_addr, transfer->size)) {
-			ret = copy_to_user(transfer->user_addr, &transfer->result, sizeof(uint64_t));
-			if (ret)
-				pr_warn("Failed to copy_to_user (id=%u, %llx -> %llx, err=%d)\n",
-						transfer->id, (uint64_t)&transfer->result, (uint64_t)transfer->user_addr, ret);
-		} else {
-			*(uint64_t *)transfer->user_addr = transfer->result;
-		}
-	}
-
-	release_mx_transfer(transfer);
-
-	return ret;
-}
-
-static ssize_t mx_transfer_submit_ctrl(struct mx_file_ctx *ctx,
-		struct mx_pci_dev *mx_pdev,
-		struct mx_transfer *transfer, int opcode, bool nowait)
-{
-	size_t size = transfer->size;
-	ssize_t ret;
-
-	ret = mx_transfer_init_ctrl(ctx, mx_pdev, transfer, opcode);
-	if (ret < 0) {
-		release_mx_transfer(transfer);
-		return ret;
-	}
-
-	trace_mx_dma_xfer_enqueue(mx_pdev->dev_id, transfer->id, opcode,
-			transfer->dir, transfer->size, false, 0, 1);
-	mx_transfer_queue(mx_pdev->io_queue, transfer);
-	if (nowait) {
-		percpu_ref_get(&mx_pdev->io_ref);
-
-		mx_transfer_schedule_wait(mx_pdev, transfer);
-		return size;
-	}
-
-	return mx_transfer_wait(mx_pdev, transfer);
-}
-
 static int mx_parallel_count_for(struct mx_pci_dev *mx_pdev, void __user *buf, size_t size)
 {
 	uintptr_t first_page = (uintptr_t)buf >> PAGE_SHIFT;
@@ -773,24 +700,6 @@ static int mx_parallel_count_for(struct mx_pci_dev *mx_pdev, void __user *buf, s
 	return max_t(int, count, 1);
 }
 
-ssize_t read_data_from_device(struct mx_file_ctx *ctx,
-		char __user *user_addr, size_t size, loff_t *fpos, int opcode)
-{
-	struct mx_pci_dev *mx_pdev = ctx->mx_pdev;
-
-	return mx_transfer_submit_sg_split(ctx, mx_pdev, user_addr, size, *fpos,
-			DMA_FROM_DEVICE, opcode, 1, false);
-}
-
-ssize_t write_data_to_device(struct mx_file_ctx *ctx,
-		const char __user *user_addr, size_t size, loff_t *fpos, int opcode, bool nowait)
-{
-	struct mx_pci_dev *mx_pdev = ctx->mx_pdev;
-
-	return mx_transfer_submit_sg_split(ctx, mx_pdev, (void __user *)user_addr, size, *fpos,
-			DMA_TO_DEVICE, opcode, 1, nowait);
-}
-
 ssize_t read_data_from_device_parallel(struct mx_file_ctx *ctx,
 		char __user *buf, size_t size, loff_t *fpos, int opcode)
 {
@@ -809,36 +718,6 @@ ssize_t write_data_to_device_parallel(struct mx_file_ctx *ctx,
 
 	return mx_transfer_submit_sg_split(ctx, mx_pdev, (void __user *)buf, size, *fpos,
 			DMA_TO_DEVICE, opcode, count, nowait);
-}
-
-ssize_t read_ctrl_from_device(struct mx_file_ctx *ctx,
-		char __user *user_addr, size_t size, loff_t *fpos, int opcode)
-{
-	struct mx_pci_dev *mx_pdev = ctx->mx_pdev;
-	struct mx_transfer *transfer;
-
-	transfer = alloc_mx_transfer(user_addr, size, *fpos, DMA_FROM_DEVICE);
-	if (!transfer) {
-		pr_warn("Failed to alloc mx_transfer for read_ctrl\n");
-		return -ENOMEM;
-	}
-
-	return mx_transfer_submit_ctrl(ctx, mx_pdev, transfer, opcode, false);
-}
-
-ssize_t write_ctrl_to_device(struct mx_file_ctx *ctx,
-		const char __user *user_addr, size_t size, loff_t *fpos, int opcode, bool nowait)
-{
-	struct mx_pci_dev *mx_pdev = ctx->mx_pdev;
-	struct mx_transfer *transfer;
-
-	transfer = alloc_mx_transfer((void __user *)user_addr, size, *fpos, DMA_TO_DEVICE);
-	if (!transfer) {
-		pr_warn("Failed to alloc mx_transfer for write_ctrl\n");
-		return -ENOMEM;
-	}
-
-	return mx_transfer_submit_ctrl(ctx, mx_pdev, transfer, opcode, nowait);
 }
 
 ssize_t submit_protocol_transfer(struct mx_file_ctx *ctx, char __user *buf,

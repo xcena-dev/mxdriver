@@ -305,24 +305,6 @@ static void *create_mx_command_sg(struct mx_pci_dev *mx_pdev, struct mx_transfer
 	return (void*)comm;
 }
 
-static void *create_mx_command_ctrl(struct mx_transfer *transfer, int opcode)
-{
-	struct mx_command *comm;
-	int ret;
-
-	comm = alloc_mx_command(transfer, opcode);
-	if (!comm) {
-		pr_warn("Failed to allocate mx_command\n");
-		return ERR_PTR(-ENOMEM);
-	}
-
-	ret = mx_fill_ctrl_doorbell(transfer, &comm->doorbell_value);
-	if (ret)
-		return ERR_PTR(ret);
-
-	return (void*)comm;
-}
-
 static int alloc_queue(struct device *dev, struct mx_queue_v2 *queue, uint32_t q_depth)
 {
 	queue->depth = q_depth;
@@ -781,5 +763,4 @@ void register_mx_ops_v2(struct mx_operations *ops)
 	ops->recover_queue = recover_mx_queue;
 	ops->free_queue = free_mx_queue;
 	ops->create_command_sg = create_mx_command_sg;
-	ops->create_command_ctrl = create_mx_command_ctrl;
 }

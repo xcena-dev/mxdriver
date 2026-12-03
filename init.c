@@ -776,7 +776,6 @@ stop_protocol:
 		return false;
 	}
 
-	mx_free_registered_mboxes(mx_pdev);
 	if (mx_pdev->page_pool) {
 		dma_pool_destroy(mx_pdev->page_pool);
 		mx_pdev->page_pool = NULL;

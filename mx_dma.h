@@ -55,9 +55,6 @@
 
 #define MXDMA_BAR_INDEX		2
 
-#define MAX_NUM_OF_MBOX		80
-#define HMBOX_UPDATE_BITMASK	(1ull << 18)
-
 #define POLLING_INTERVAL_MSEC	4
 #define ZOMBIE_POLL_INTERVAL_MSEC	1000
 
@@ -130,35 +127,6 @@ enum mx_liveness_health {
 	MX_LIVENESS_DEAD	= 3,
 };
 
-typedef union {
-	struct {
-		uint8_t index :7;
-		uint8_t phase :1;
-	};
-	uint8_t full;
-} mbox_index_t;
-
-typedef union {
-	struct {
-		uint64_t mid : 8;
-		uint64_t ctx_base : 16;
-		uint64_t data_base : 16;
-		uint64_t q_size : 4;
-		uint64_t data_size : 4;
-		uint64_t tail : 8;
-		uint64_t head : 8;
-	};
-	uint64_t u64;
-} mbox_context_t;
-
-struct mx_mbox {
-	uint64_t r_ctx_addr;
-	uint64_t w_ctx_addr;
-	uint64_t data_addr;
-	mbox_context_t ctx;
-	uint32_t depth;
-	struct mutex lock;
-};
 
 struct mx_sg_context {
 	refcount_t refcount;
@@ -321,7 +289,6 @@ struct mx_operations {
 	int (*recover_queue) (struct mx_pci_dev *);
 	void (*free_queue) (struct mx_pci_dev *);
 	void * (*create_command_sg) (struct mx_pci_dev *, struct mx_transfer *, int);
-	void * (*create_command_ctrl) (struct mx_transfer *, int);
 	void * (*create_command_passthru) (struct mx_transfer *, int subopcode);
 } __randomize_layout;
 
@@ -390,9 +357,6 @@ struct mx_pci_dev {
 
 	int reserved_hio_qid;
 
-	struct mx_mbox *sq_mbox_list[MAX_NUM_OF_MBOX];
-	struct mx_mbox *cq_mbox_list[MAX_NUM_OF_MBOX];
-
 	struct task_struct *submit_thread;
 	struct task_struct *complete_thread;
 	struct workqueue_struct *async_wq;
@@ -424,15 +388,8 @@ int zombie_cleanup_handler(void *data);
 ssize_t read_data_from_device_parallel(struct mx_file_ctx *ctx, char __user *buf, size_t size, loff_t *fpos, int opcode);
 ssize_t write_data_to_device_parallel(struct mx_file_ctx *ctx, const char __user *buf, size_t size, loff_t *fpos, int opcode, bool nowait);
 
-ssize_t read_data_from_device(struct mx_file_ctx *ctx, char __user *buf, size_t size, loff_t *fpos, int opcode);
-ssize_t write_data_to_device(struct mx_file_ctx *ctx, const char __user *buf, size_t size, loff_t *fpos, int opcode, bool nowait);
-
-ssize_t read_ctrl_from_device(struct mx_file_ctx *ctx, char __user *buf, size_t size, loff_t *fpos, int opcode);
-ssize_t write_ctrl_to_device(struct mx_file_ctx *ctx, const char __user *buf, size_t size, loff_t *fpos, int opcode, bool nowait);
-
 long ioctl_to_device(struct mx_file_ctx *ctx, unsigned int cmd, unsigned long arg);
 bool mx_ioctl_is_direct_cmd(unsigned int cmd);
-void mx_free_registered_mboxes(struct mx_pci_dev *mx_pdev);
 
 bool mx_pdev_get_live(struct mx_pci_dev *mx_pdev);
 void mx_pdev_put(struct mx_pci_dev *mx_pdev);
@@ -474,24 +431,6 @@ void mx_queue_common_init(struct mx_queue *q, struct mx_pci_dev *mx_pdev, const 
 int mx_start_io_queue(struct mx_pci_dev *mx_pdev, struct mx_queue *q);
 void mx_stop_queue_threads(struct mx_pci_dev *mx_pdev);
 void mx_queue_submit(struct mx_queue *q, struct mx_transfer **transfers, int count);
-
-static inline int mx_fill_ctrl_doorbell(struct mx_transfer *transfer, uint64_t *doorbell)
-{
-	if (transfer->dir != DMA_TO_DEVICE)
-		return 0;
-
-	if (access_ok(transfer->user_addr, transfer->size)) {
-		if (copy_from_user(doorbell, transfer->user_addr, sizeof(*doorbell))) {
-			pr_warn("Failed to copy_from_user (%llx <- %llx)\n",
-					(uint64_t)doorbell, (uint64_t)transfer->user_addr);
-			return -EFAULT;
-		}
-	} else {
-		*doorbell = *(uint64_t *)transfer->user_addr;
-	}
-
-	return 0;
-}
 
 int mx_submit_handler(void *arg);
 int mx_complete_handler(void *arg);
@@ -535,11 +474,3 @@ int mx_bar_mmap(struct mx_pci_dev *mx_pdev, struct mx_file_ctx *ctx,
 void register_mx_ops_v1(struct mx_operations *ops);
 void register_mx_ops_v2(struct mx_operations *ops);
 
-
-bool is_empty(struct mx_mbox *mbox);
-bool is_full(struct mx_mbox *mbox);
-uint32_t get_free_space(struct mx_mbox *mbox);
-uint32_t get_pending_count(struct mx_mbox *mbox);
-uint8_t get_next_index(uint8_t _index, uint32_t count, uint32_t depth);
-uint32_t get_data_offset(uint8_t _db);
-void mx_mbox_init(struct mx_mbox *mbox, uint64_t ctx_addr, uint64_t data_addr, uint64_t ctx);

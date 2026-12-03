@@ -101,7 +101,8 @@ static long mxdma_device_ioctl(struct file *file, unsigned int cmd, unsigned lon
 	if (mx_lease_ioctl_cmd(cmd)) {
 		ret = mx_lease_ioctl(ctx, cmd, arg);
 	} else if (!mx_ioctl_is_direct_cmd(cmd)) {
-		ret = ioctl_to_device(ctx, cmd, arg);
+		pr_warn("unknown ioctl cmd(%u)\n", cmd);
+		ret = -EINVAL;
 	} else {
 		ret = mx_lease_direct_begin(ctx);
 		if (!ret) {

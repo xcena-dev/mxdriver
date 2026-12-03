@@ -638,7 +638,6 @@ int mx_bar_mmap(struct mx_pci_dev *mx_pdev, struct mx_file_ctx *ctx,
 	struct mx_bar_vma *bar_vma;
 	resource_size_t vm_size;
 	unsigned long pfn;
-	uint32_t qid;
 	int ret;
 
 	bar_vma = kzalloc(sizeof(*bar_vma), GFP_KERNEL);
@@ -650,13 +649,6 @@ int mx_bar_mmap(struct mx_pci_dev *mx_pdev, struct mx_file_ctx *ctx,
 	if (!mx_pdev->enabled) {
 		ret = -ENODEV;
 		goto out_unlock;
-	}
-
-	for (qid = 0; qid < MAX_NUM_OF_MBOX; qid++) {
-		if (mx_pdev->sq_mbox_list[qid]) {
-			ret = -EBUSY;
-			goto out_unlock;
-		}
 	}
 
 	if (vma->vm_pgoff != 0) {
