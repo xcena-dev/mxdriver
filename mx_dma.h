@@ -40,6 +40,7 @@
 
 #include "include/uapi/mx_dma_lease.h"
 #include "lease_sm.h"
+#include "port_interleave.h"
 
 #ifndef CONFIG_WO_CXL
 #define MEM_NAME_LEN		(3)
@@ -86,6 +87,12 @@ enum {
 	ADMIN_OPCODE_DELETE_IO_CQ,
 	ADMIN_OPCODE_CREATE_IO_SQ,
 	ADMIN_OPCODE_DELETE_IO_SQ,
+	ADMIN_OPCODE_SET_PORT_INTERLEAVE,
+};
+
+enum {
+	MX_PORT_INTERLEAVE_NOTIFY = 1,
+	MX_PORT_INTERLEAVE_CONFIRM = 2,
 };
 
 enum {
@@ -290,6 +297,8 @@ struct mx_operations {
 	void (*free_queue) (struct mx_pci_dev *);
 	void * (*create_command_sg) (struct mx_pci_dev *, struct mx_transfer *, int);
 	void * (*create_command_passthru) (struct mx_transfer *, int subopcode);
+	int (*port_interleave) (struct mx_pci_dev *, u8 kind, u8 state, u8 *control,
+				u64 *payload);
 } __randomize_layout;
 
 struct mx_bar_map {
@@ -341,6 +350,9 @@ struct mx_pci_dev {
 	unsigned int liveness_dead_ms;
 	unsigned int liveness_max_mult;
 
+	struct mutex port_interleave_lock;
+	int port_interleave_result;
+
 	void __iomem *bar;
 	resource_size_t bar_mapped_size;
 
@@ -361,7 +373,6 @@ struct mx_pci_dev {
 	struct task_struct *complete_thread;
 	struct workqueue_struct *async_wq;
 
-	int num_of_cdev;
 	struct mx_char_dev mx_cdev[NUM_OF_MX_CDEV];
 
 	size_t page_size;

@@ -194,8 +194,84 @@ if ! grep -q 'admin_desynced' <<<"$completion_timeout_block" ||
     echo "a doorbelled admin command without completion must fail closed" >&2
     exit 1
 fi
-if search_re 'cmpl(\.|->)status' core_v2.c; then
-    echo "a v2 completion carries no status; its opcode echo is not a failure" >&2
+if search_lines 'cmpl(\.|->)status' core_v2.c | \
+    grep -Ev 'MX_V2_CQ_CONTROL\(le16_to_cpu\(cmpl(\.|->)status\)\)' | grep -q .; then
+    echo "a v2 completion status word echoes phase and opcode; read only its control field" >&2
+    exit 1
+fi
+if ! grep -qF '*control = MX_V2_CQ_CONTROL(le16_to_cpu(cmpl.status));' core_v2.c; then
+    echo "submit_sync_command hands the completion control field to its caller" >&2
+    exit 1
+fi
+if grep -E 'submit_sync_command\(' core_v2.c | \
+    grep -Ev 'static bool submit_sync_command|, NULL\)|, payload, control\)' | grep -q .; then
+    echo "every v2 admin command but port_interleave ignores the completion control field" >&2
+    exit 1
+fi
+port_interleave_block=$(sed -n '/^static int port_interleave(/,/^}/p' core_v2.c)
+port_interleave_send_block=$(sed -n '/^static ssize_t port_interleave_send(/,/^}/p' init.c)
+if [ "$(grep -c ', payload, control)' core_v2.c)" -ne 1 ] ||
+   ! grep -qF 'submit_sync_command(admin_queue, &comm, payload, control)' \
+       <<<"$port_interleave_block" ||
+   ! grep -qF 'READ_ONCE(admin_queue->admin_desynced) ? -ETIMEDOUT : -EBUSY' \
+       <<<"$port_interleave_block" ||
+   ! grep -qF 'ops.port_interleave(mx_pdev, kind, state, &control, &payload);' \
+       <<<"$port_interleave_send_block" ||
+   ! grep -qF 'ret = mx_port_interleave_answer(control, payload, &answer);' \
+       <<<"$port_interleave_send_block" ||
+   ! grep -qF 'WRITE_ONCE(mx_pdev->port_interleave_result, answer);' \
+       <<<"$port_interleave_send_block" ||
+   ! grep -qF 'return ret ? ret : count;' <<<"$port_interleave_send_block"; then
+    echo "only port_interleave reads the control field, and the write returns the FW verdict" >&2
+    exit 1
+fi
+if ! grep -qF 'comm.opcode = ADMIN_OPCODE_SET_PORT_INTERLEAVE;' \
+       <<<"$port_interleave_block" ||
+   ! grep -qF 'comm.io_queue_info.port_interleave.kind = kind;' \
+       <<<"$port_interleave_block" ||
+   ! grep -qF 'comm.io_queue_info.port_interleave.state = state;' \
+       <<<"$port_interleave_block"; then
+    echo "port_interleave sends opcode 4 with the kind and state it was given" >&2
+    exit 1
+fi
+notify_block=$(sed -n '/^static ssize_t notify_store(/,/^}/p' init.c)
+confirm_block=$(sed -n '/^static ssize_t confirm_store(/,/^}/p' init.c)
+if ! grep -qF 'if (strnlen(buf, count) != count || kstrtouint(buf, 0, &state) ||' \
+       <<<"$notify_block" ||
+   ! grep -qF 'state < 1 || state > 3)' <<<"$notify_block" ||
+   ! grep -qF 'return port_interleave_send(dev, MX_PORT_INTERLEAVE_NOTIFY, state, count);' \
+       <<<"$notify_block" ||
+   ! grep -qF 'if (strnlen(buf, count) != count || !sysfs_streq(buf, "1"))' \
+       <<<"$confirm_block" ||
+   ! grep -qF 'return port_interleave_send(dev, MX_PORT_INTERLEAVE_CONFIRM, 0, count);' \
+       <<<"$confirm_block"; then
+    echo "notify takes 1 to 3 and confirm takes 1, each refusing a NUL before the end" >&2
+    exit 1
+fi
+create_pdev_block=$(sed -n '/^static int create_mx_pdev(/,/^}/p' init.c)
+create_cdev_block=$(sed -n '/^static int create_mx_cdev(/,/^}/p' init.c)
+line_of () {
+    grep -nF "$1" <<<"$create_pdev_block" | head -n1 | cut -d: -f1 || true
+}
+event_line=$(line_of 'ret = create_mx_cdev(mx_pdev, MX_CDEV_EVENT);')
+bdf_line=$(line_of 'ret = create_mx_cdev(mx_pdev, MX_CDEV_BDF);')
+online_line=$(line_of 'mxdma_device_online(mx_pdev);')
+ioctl_line=$(line_of 'return create_mx_cdev(mx_pdev, MX_CDEV_IOCTL);')
+cdev_calls=$(grep -cF 'create_mx_cdev(' <<<"$create_pdev_block" || true)
+if [ -z "$event_line" ] || [ -z "$bdf_line" ] || [ -z "$online_line" ] ||
+   [ -z "$ioctl_line" ] || [ "$cdev_calls" -ne 3 ] ||
+   [ "$event_line" -ge "$online_line" ] || [ "$bdf_line" -ge "$online_line" ] ||
+   [ "$ioctl_line" -ne $((online_line + 1)) ] ||
+   ! grep -qF 'MKDEV(MAJOR(mx_pdev->dev_no), type);' <<<"$create_cdev_block"; then
+    echo "the ioctl node, which takes DMA and port interleave writes, is added last," >&2
+    echo "right after the device goes online, and each node keeps its own minor" >&2
+    exit 1
+fi
+if ! grep -qF 'percpu_ref_tryget_live(&mx_pdev->io_ref)' <<<"$port_interleave_send_block" ||
+   ! grep -qF 'READ_ONCE(mx_pdev->lease.removed) || !mx_pdev->enabled' \
+       <<<"$port_interleave_send_block" ||
+   ! grep -qF 'percpu_ref_put(&mx_pdev->io_ref);' <<<"$port_interleave_send_block"; then
+    echo "a port interleave request enters like an ioctl and holds io_ref until it ends" >&2
     exit 1
 fi
 publisher_check=$(search_context \

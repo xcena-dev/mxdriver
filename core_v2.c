@@ -8,11 +8,23 @@
 
 typedef struct
 {
-	uint16_t depth;
+	union {
+		uint16_t depth;
+		struct {
+			uint8_t kind;
+			uint8_t state;
+		} port_interleave;
+	};
 	uint16_t cq_id;
 	uint16_t sq_id;
 	uint16_t rsvd1;
 } io_queue_info_t;
+
+static_assert(sizeof(io_queue_info_t) == sizeof(uint64_t),
+	      "port interleave kind and state share the queue info qword");
+static_assert(offsetof(io_queue_info_t, port_interleave.kind) == 0 &&
+	      offsetof(io_queue_info_t, port_interleave.state) == 1,
+	      "FW reads the port interleave kind from byte 0 and its state from byte 1");
 
 struct mx_queue_v2 {
 	struct mx_queue common;
@@ -76,6 +88,16 @@ struct mx_completion
 	uint16_t command_id;
 	uint16_t status;
 } __packed;
+
+static_assert(MX_V2_CQ_CONTROL(0x00a9) == MX_V2_CQ_CONTROL_COMMAND_ERROR,
+	      "v2 CQ status is phase:1 opcode:4 isAdmin:1 control:4");
+static_assert(MX_V2_CQ_CONTROL(0x0069) == MX_V2_CQ_CONTROL_DMA_SUCCESS,
+	      "v2 CQ status is phase:1 opcode:4 isAdmin:1 control:4");
+static_assert(MX_V2_CQ_CONTROL(0xffff) == 0xf,
+	      "v2 CQ status is phase:1 opcode:4 isAdmin:1 control:4");
+static_assert(ADMIN_OPCODE_SET_PORT_INTERLEAVE == 4 &&
+	      MX_PORT_INTERLEAVE_NOTIFY == 1 && MX_PORT_INTERLEAVE_CONFIRM == 2,
+	      "FW admin opcode 4 takes kind 1 (Notify) or 2 (Confirm)");
 
 static bool is_pushable(struct mx_queue_v2 *queue)
 {
@@ -427,7 +449,8 @@ static void record_admin_terminal(struct mx_queue_v2 *admin_queue,
 	}
 }
 
-static bool submit_sync_command(struct mx_queue_v2* queue, struct mx_command *c, uint64_t *result)
+static bool submit_sync_command(struct mx_queue_v2* queue, struct mx_command *c, uint64_t *result,
+				u8 *control)
 {
 	struct mx_completion cmpl;
 	struct mx_pci_dev *mx_pdev = queue->common.mx_pdev;
@@ -485,6 +508,8 @@ terminal:
 
 	if (result)
 		*result = le64_to_cpu(cmpl.result);
+	if (control)
+		*control = MX_V2_CQ_CONTROL(le16_to_cpu(cmpl.status));
 
 	return true;
 }
@@ -495,7 +520,7 @@ static bool delete_io_sq(struct mx_queue_v2 *admin_queue, uint16_t qid)
 
 	comm.opcode = ADMIN_OPCODE_DELETE_IO_SQ;
 	comm.io_queue_info.sq_id = qid;
-	return submit_sync_command(admin_queue, &comm, NULL);
+	return submit_sync_command(admin_queue, &comm, NULL, NULL);
 }
 
 static bool delete_io_cq(struct mx_queue_v2 *admin_queue, uint16_t qid)
@@ -504,7 +529,24 @@ static bool delete_io_cq(struct mx_queue_v2 *admin_queue, uint16_t qid)
 
 	comm.opcode = ADMIN_OPCODE_DELETE_IO_CQ;
 	comm.io_queue_info.cq_id = qid;
-	return submit_sync_command(admin_queue, &comm, NULL);
+	return submit_sync_command(admin_queue, &comm, NULL, NULL);
+}
+
+static int port_interleave(struct mx_pci_dev *mx_pdev, u8 kind, u8 state,
+			   u8 *control, u64 *payload)
+{
+	struct mx_queue_v2 *admin_queue =
+		(struct mx_queue_v2 *)mx_pdev->admin_queue;
+	struct mx_command comm = {};
+
+	if (!admin_queue || READ_ONCE(mx_pdev->protocol_poisoned))
+		return -EIO;
+	comm.opcode = ADMIN_OPCODE_SET_PORT_INTERLEAVE;
+	comm.io_queue_info.port_interleave.kind = kind;
+	comm.io_queue_info.port_interleave.state = state;
+	if (!submit_sync_command(admin_queue, &comm, payload, control))
+		return READ_ONCE(admin_queue->admin_desynced) ? -ETIMEDOUT : -EBUSY;
+	return 0;
 }
 
 static int drain_pending_admin(struct mx_pci_dev *mx_pdev)
@@ -615,7 +657,7 @@ static int configure_io_queue(struct mx_pci_dev *mx_pdev)
 	comm.opcode = ADMIN_OPCODE_CREATE_IO_CQ;
 	comm.host_addr = cpu_to_le64(io_queue->cq_dma_addr);
 	comm.io_queue_info.depth = io_queue->depth;
-	if (!submit_sync_command(admin_queue, &comm, &result)) {
+	if (!submit_sync_command(admin_queue, &comm, &result, NULL)) {
 		pr_err("Failed to create IO completion queue\n");
 		return -EIO;
 	}
@@ -624,7 +666,7 @@ static int configure_io_queue(struct mx_pci_dev *mx_pdev)
 	comm.opcode = ADMIN_OPCODE_CREATE_IO_SQ;
 	comm.host_addr = cpu_to_le64(io_queue->sq_dma_addr);
 	comm.io_queue_info.cq_id = cq_id;
-	if (!submit_sync_command(admin_queue, &comm, &result)) {
+	if (!submit_sync_command(admin_queue, &comm, &result, NULL)) {
 		pr_err("Failed to create IO submission queue\n");
 		if (READ_ONCE(admin_queue->admin_desynced))
 			return -EIO;
@@ -763,4 +805,5 @@ void register_mx_ops_v2(struct mx_operations *ops)
 	ops->recover_queue = recover_mx_queue;
 	ops->free_queue = free_mx_queue;
 	ops->create_command_sg = create_mx_command_sg;
+	ops->port_interleave = port_interleave;
 }

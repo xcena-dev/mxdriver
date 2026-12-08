@@ -452,8 +452,117 @@ static const struct attribute_group liveness_group = {
 	.attrs = liveness_attrs,
 };
 
+static ssize_t port_interleave_send(struct device *dev, u8 kind, u8 state,
+				    size_t count)
+{
+	struct mx_pci_dev *mx_pdev = dev_get_drvdata(dev);
+	u64 payload = 0;
+	u8 control = 0;
+	int answer;
+	int ret;
+
+	if (!mx_pdev || !mx_pdev->ops.port_interleave)
+		return -ENODEV;
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (!percpu_ref_tryget_live(&mx_pdev->io_ref))
+		return -ENODEV;
+
+	mutex_lock(&mx_pdev->port_interleave_lock);
+	if (READ_ONCE(mx_pdev->lease.removed) || !mx_pdev->enabled) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	ret = mx_pdev->ops.port_interleave(mx_pdev, kind, state, &control, &payload);
+	if (ret)
+		answer = mx_port_interleave_unanswered(ret);
+	else
+		ret = mx_port_interleave_answer(control, payload, &answer);
+	WRITE_ONCE(mx_pdev->port_interleave_result, answer);
+out_unlock:
+	mutex_unlock(&mx_pdev->port_interleave_lock);
+	percpu_ref_put(&mx_pdev->io_ref);
+
+	return ret ? ret : count;
+}
+
+static ssize_t notify_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	unsigned int state;
+
+	if (strnlen(buf, count) != count || kstrtouint(buf, 0, &state) ||
+	    state < 1 || state > 3)
+		return -EINVAL;
+	return port_interleave_send(dev, MX_PORT_INTERLEAVE_NOTIFY, state, count);
+}
+static DEVICE_ATTR_WO(notify);
+
+static ssize_t confirm_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	if (strnlen(buf, count) != count || !sysfs_streq(buf, "1"))
+		return -EINVAL;
+	return port_interleave_send(dev, MX_PORT_INTERLEAVE_CONFIRM, 0, count);
+}
+static DEVICE_ATTR_WO(confirm);
+
+static ssize_t result_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct mx_pci_dev *mx_pdev = dev_get_drvdata(dev);
+	int result;
+
+	if (!mx_pdev)
+		return -ENODEV;
+	result = READ_ONCE(mx_pdev->port_interleave_result);
+	switch (result) {
+	case MX_PORT_INTERLEAVE_REJECTED:
+		return sysfs_emit(buf, "rejected\n");
+	case MX_PORT_INTERLEAVE_SUCCESS:
+		return sysfs_emit(buf, "success\n");
+	case MX_PORT_INTERLEAVE_MISMATCH:
+		return sysfs_emit(buf, "mismatch\n");
+	case MX_PORT_INTERLEAVE_RESULT_NONE:
+		return sysfs_emit(buf, "none\n");
+	case MX_PORT_INTERLEAVE_RESULT_UNSUPPORTED:
+		return sysfs_emit(buf, "unsupported\n");
+	case MX_PORT_INTERLEAVE_RESULT_INVALID:
+		return sysfs_emit(buf, "invalid\n");
+	case MX_PORT_INTERLEAVE_RESULT_BUSY:
+		return sysfs_emit(buf, "busy\n");
+	case MX_PORT_INTERLEAVE_RESULT_TIMEOUT:
+		return sysfs_emit(buf, "timeout\n");
+	default:
+		return sysfs_emit(buf, "error\n");
+	}
+}
+static DEVICE_ATTR_RO(result);
+
+static struct attribute *port_interleave_attrs[] = {
+	&dev_attr_notify.attr,
+	&dev_attr_confirm.attr,
+	&dev_attr_result.attr,
+	NULL,
+};
+
+static umode_t port_interleave_is_visible(struct kobject *kobj,
+					  struct attribute *attr, int n)
+{
+	struct mx_pci_dev *mx_pdev = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return mx_pdev && mx_pdev->ops.port_interleave ? attr->mode : 0;
+}
+
+static const struct attribute_group port_interleave_group = {
+	.name = "port_interleave",
+	.attrs = port_interleave_attrs,
+	.is_visible = port_interleave_is_visible,
+};
+
 static const struct attribute_group *mxdma_dev_groups[] = {
 	&liveness_group,
+	&port_interleave_group,
 	NULL,
 };
 
@@ -495,7 +604,7 @@ static int create_mx_cdev(struct mx_pci_dev *mx_pdev, int type)
 
 	mx_cdev->magic = MAGIC_CHAR;
 	mx_cdev->mx_pdev = mx_pdev;
-	mx_cdev->cdev_no = MKDEV(MAJOR(mx_pdev->dev_no), mx_pdev->num_of_cdev++);
+	mx_cdev->cdev_no = MKDEV(MAJOR(mx_pdev->dev_no), type);
 
 	cdev_init(&mx_cdev->cdev, mxdma_fops_array[type]);
 
@@ -793,7 +902,6 @@ static int create_mx_pdev(struct pci_dev *pdev, int cxl_memdev_id,
 {
 	void (*register_mx_ops)(struct mx_operations *ops);
 	struct mx_pci_dev *mx_pdev;
-	int type;
 	int ret;
 
 	*out_pdev = NULL;
@@ -837,6 +945,8 @@ static int create_mx_pdev(struct pci_dev *pdev, int cxl_memdev_id,
 	mx_pdev->liveness_stall_ms = LIVENESS_STALL_MS_DEFAULT;
 	mx_pdev->liveness_dead_ms = LIVENESS_DEAD_MS_DEFAULT;
 	mx_pdev->liveness_max_mult = LIVENESS_MAX_MULT_DEFAULT;
+	mutex_init(&mx_pdev->port_interleave_lock);
+	mx_pdev->port_interleave_result = MX_PORT_INTERLEAVE_RESULT_NONE;
 	mx_pdev->reserved_hio_qid = -1;
 	INIT_LIST_HEAD(&mx_pdev->registry_entry);
 	INIT_LIST_HEAD(&mx_pdev->zombie_list);
@@ -884,13 +994,14 @@ static int create_mx_pdev(struct pci_dev *pdev, int cxl_memdev_id,
 			mx_pdev->page_size, mx_pdev->page_size, 0);
 	if (!mx_pdev->page_pool)
 		return -ENOMEM;
-	for (type = 0; type < NUM_OF_MX_CDEV; type++) {
-		ret = create_mx_cdev(mx_pdev, type);
-		if (ret)
-			return ret;
-	}
+	ret = create_mx_cdev(mx_pdev, MX_CDEV_EVENT);
+	if (!ret)
+		ret = create_mx_cdev(mx_pdev, MX_CDEV_BDF);
+	if (ret)
+		return ret;
+	/* INTENTIONAL: the ioctl node takes DMA and port interleave writes, so it comes last. */
 	mxdma_device_online(mx_pdev);
-	return 0;
+	return create_mx_cdev(mx_pdev, MX_CDEV_IOCTL);
 }
 
 static const struct pci_device_id pci_ids[] = {

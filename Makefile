@@ -47,7 +47,12 @@ test-uapi:
 	$(CC) -m32 -std=c11 -Wall -Wextra -Werror -I$(PWD) -I$(PWD)/include/uapi \
 		-I$(MULTIARCH_INCLUDE) \
 		-c tests/lease_uapi_layout_test.c -o /tmp/mx_lease_uapi_layout_test_32.o
-test-source:
+test-port-interleave:
+	@dir=$$(mktemp -d /tmp/mx-port-interleave.XXXXXX) && trap 'rm -rf "$$dir"' EXIT && \
+	$(CC) -std=c11 -Wall -Wextra -Werror -I$(PWD) \
+		tests/port_interleave_answer_test.c -o "$$dir/test" && \
+	"$$dir/test"
+test-source: test-port-interleave
 	bash tests/lifecycle_source_test.sh
 	bash tests/dkms_source_layout_test.sh
 endif
