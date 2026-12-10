@@ -12,6 +12,10 @@ ifneq ($(KERNELRELEASE),)
 ifeq ($(WO_CXL),1)
 	EXTRA_CFLAGS += -DCONFIG_WO_CXL
 endif
+ifeq ($(MX_DMA_TEST_IRQ),1)
+	EXTRA_CFLAGS += -DMX_DMA_TEST_IRQ
+	mx_dma-objs += test_irq.o
+endif
 ifeq ($(MX_DMA_DISABLE_TRACE),1)
 	EXTRA_CFLAGS += -DMX_DMA_DISABLE_TRACE
 else

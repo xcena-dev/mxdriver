@@ -357,6 +357,10 @@ struct mx_pci_dev {
 	resource_size_t bar_mapped_size;
 
 	bool irq_requested;
+#ifdef MX_DMA_TEST_IRQ
+	bool test_irq_requested;
+	atomic_t test_irq_count;
+#endif
 
 	struct mx_bar_map *bar_map;
 

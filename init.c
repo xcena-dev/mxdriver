@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: <SPDX License Expression>
 
 #include "mx_dma.h"
+#include "test_irq.h"
 
 static struct class *mxdma_class;
 struct kmem_cache *mx_transfer_cache;
@@ -92,6 +93,7 @@ static void pci_device_exit(struct mx_pci_dev* mx_pdev)
 {
 	struct pci_dev *pdev = mx_pdev->pdev;
 
+	test_irq_free(mx_pdev);
 	if (mx_pdev->irq_requested) {
 		free_irq(pci_irq_vector(pdev, 0), mx_pdev);
 		mx_pdev->irq_requested = false;
@@ -183,7 +185,7 @@ static int pci_device_init(struct mx_pci_dev* mx_pdev)
 	}
 
 	if (pci_dev_msi_enabled(pdev) == false) {
-		ret = pci_enable_msi(pdev);
+		ret = test_irq_enable_msi(pdev);
 		if (ret) {
 			pr_err("Failed to pci_enable_msi (err=%d)\n", ret);
 			return ret;
@@ -203,6 +205,7 @@ static int pci_device_init(struct mx_pci_dev* mx_pdev)
 		return ret;
 	}
 	mx_pdev->irq_requested = true;
+	test_irq_request(mx_pdev);
 
 	return 0;
 }
@@ -563,6 +566,9 @@ static const struct attribute_group port_interleave_group = {
 static const struct attribute_group *mxdma_dev_groups[] = {
 	&liveness_group,
 	&port_interleave_group,
+#ifdef MX_DMA_TEST_IRQ
+	&test_irq_group,
+#endif
 	NULL,
 };
 
