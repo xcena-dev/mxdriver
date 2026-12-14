@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: <SPDX License Expression> */
 
+#include "compute_port.h"
+
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -88,6 +90,8 @@ enum {
 	ADMIN_OPCODE_CREATE_IO_SQ,
 	ADMIN_OPCODE_DELETE_IO_SQ,
 	ADMIN_OPCODE_SET_PORT_INTERLEAVE,
+	ADMIN_OPCODE_SET_COMPUTE_PORT,
+	ADMIN_OPCODE_QUERY_COMPUTE_PORT,
 };
 
 enum {
@@ -173,6 +177,7 @@ struct mx_transfer {
 
 	bool     no_completion;
 	uint8_t  status;
+	bool     failed;
 
 	bool is_zombie;
 	atomic_t wait_claimed;
@@ -258,6 +263,7 @@ struct mx_completion_info {
 	int id;
 	uint64_t result;
 	uint8_t status;
+	bool failed;
 };
 
 struct mx_queue_ops {
@@ -294,6 +300,7 @@ struct mx_operations {
 	int (*init_queue) (struct mx_pci_dev *);
 	int (*release_queue) (struct mx_pci_dev *);
 	int (*recover_queue) (struct mx_pci_dev *);
+	int (*set_compute_port) (struct mx_pci_dev *, bool query, uint64_t *result);
 	void (*free_queue) (struct mx_pci_dev *);
 	void * (*create_command_sg) (struct mx_pci_dev *, struct mx_transfer *, int);
 	void * (*create_command_passthru) (struct mx_transfer *, int subopcode);
@@ -328,6 +335,11 @@ struct mx_pci_dev {
 	bool dma_reclaim_safe;
 	bool queue_dma_programmed;
 	bool protocol_poisoned;
+	struct rw_semaphore compute_sem;
+	struct mx_compute_state compute;
+	struct list_head compute_pending_entry;
+	u64 compute_pending_token;
+	atomic_t active_direct;
 	bool teardown_started;
 	bool module_ref_held;
 	bool pci_ref_held;
@@ -405,6 +417,10 @@ ssize_t write_data_to_device_parallel(struct mx_file_ctx *ctx, const char __user
 
 long ioctl_to_device(struct mx_file_ctx *ctx, unsigned int cmd, unsigned long arg);
 bool mx_ioctl_is_direct_cmd(unsigned int cmd);
+int mx_pair_compute_ports(struct mx_pci_dev *dev, u64 *result);
+int mx_refresh_compute_role(struct mx_pci_dev *dev);
+bool mx_ioctl_is_compute_port_cmd(unsigned int cmd);
+long mx_compute_port_ioctl(struct mx_file_ctx *ctx, unsigned long arg);
 
 bool mx_pdev_get_live(struct mx_pci_dev *mx_pdev);
 void mx_pdev_put(struct mx_pci_dev *mx_pdev);
@@ -416,7 +432,7 @@ int mx_lease_transfer_get(struct mx_file_ctx *ctx, struct mx_transfer *transfer)
 void mx_lease_transfer_put(struct mx_transfer *transfer);
 bool mx_lease_ioctl_cmd(unsigned int cmd);
 long mx_lease_ioctl(struct mx_file_ctx *ctx, unsigned int cmd, unsigned long arg);
-int mx_lease_direct_begin(struct mx_file_ctx *ctx);
+int mx_lease_direct_begin(struct mx_file_ctx *ctx, bool mmap);
 void mx_lease_direct_end(struct mx_file_ctx *ctx);
 int mx_lease_authorize_no_completion(struct mx_file_ctx *ctx);
 int mx_lease_authorize_memory_cmd(struct mx_file_ctx *ctx, u16 subopcode);

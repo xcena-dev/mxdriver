@@ -37,7 +37,8 @@
 	{ 7,  "WRITE_DATA"         },	\
 	{ 8,  "PASSTHRU_CMD"       },	\
 	{ 9,  "HIO_SEND"           },	\
-	{ 10, "HIO_RECV"           }
+	{ 10, "HIO_RECV"           },	\
+	{ 18, "SET_COMPUTE_PORT"   }
 
 TRACE_EVENT(mx_dma_ioctl_enter,
 	TP_PROTO(int dev_id, unsigned int cmd),

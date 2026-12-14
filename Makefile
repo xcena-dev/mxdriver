@@ -56,7 +56,12 @@ test-port-interleave:
 	$(CC) -std=c11 -Wall -Wextra -Werror -I$(PWD) \
 		tests/port_interleave_answer_test.c -o "$$dir/test" && \
 	"$$dir/test"
-test-source: test-port-interleave
+test-compute-role:
+	@dir=$$(mktemp -d /tmp/mx-compute-role.XXXXXX) && trap 'rm -rf -- "$$dir"' EXIT && \
+	$(CC) -std=c11 -Wall -Wextra -Werror -I$(PWD) \
+		tests/compute_role_test.c -o "$$dir/test" && \
+	"$$dir/test"
+test-source: test-port-interleave test-compute-role
 	bash tests/lifecycle_source_test.sh
 	bash tests/dkms_source_layout_test.sh
 endif

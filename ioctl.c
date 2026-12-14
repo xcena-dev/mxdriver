@@ -40,9 +40,11 @@ struct mx_ioctl_protocol_cmd
 #define MX_IOCTL_PASSTHRU_CMD		_IOWR(MX_IOCTL_MAGIC, 8, struct mx_ioctl_passthru_cmd)
 #define MX_IOCTL_HIO_SEND		_IOW(MX_IOCTL_MAGIC, 9, struct mx_ioctl_protocol_cmd)
 #define MX_IOCTL_HIO_RECV		_IOW(MX_IOCTL_MAGIC, 10, struct mx_ioctl_protocol_cmd)
+#define MX_IOCTL_SET_COMPUTE_PORT	_IOR(MX_IOCTL_MAGIC, 18, uint64_t)
 
 static_assert(_IOC_NR(MX_IOCTL_READ_DATA)     == 6,  "MX_IOCTL_* changed — update trace.h + ioctl_to_device");
 static_assert(_IOC_NR(MX_IOCTL_HIO_RECV)      == 10, "MX_IOCTL_* changed — update trace.h + ioctl_to_device");
+static_assert(_IOC_NR(MX_IOCTL_SET_COMPUTE_PORT) == 18, "MX_IOCTL_* changed — update trace.h + mx_ioctl_is_compute_port_cmd");
 
 bool mx_ioctl_is_direct_cmd(unsigned int cmd)
 {
@@ -141,6 +143,40 @@ static long ioctl_hio_protocol(struct mx_file_ctx *file_ctx,
 		return -EINVAL;
 
 	return submit_protocol_transfer(file_ctx, cmd.buf, cmd.size, opcode);
+}
+
+bool mx_ioctl_is_compute_port_cmd(unsigned int cmd)
+{
+	return cmd == MX_IOCTL_SET_COMPUTE_PORT;
+}
+
+static long ioctl_set_compute_port(struct mx_file_ctx *file_ctx, unsigned long arg)
+{
+	u64 __user *out = (u64 __user *)arg;
+	u64 result = 0;
+	long ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!file_ctx->mx_pdev->ops.set_compute_port)
+		return -EOPNOTSUPP;
+	if (put_user(result, out))
+		return -EFAULT;
+
+	ret = mx_pair_compute_ports(file_ctx->mx_pdev, &result);
+	if (ret)
+		return ret;
+	return put_user(result, out) ? -EFAULT : 0;
+}
+
+long mx_compute_port_ioctl(struct mx_file_ctx *file_ctx, unsigned long arg)
+{
+	long ret;
+
+	trace_mx_dma_ioctl_enter(file_ctx->mx_pdev->dev_id, MX_IOCTL_SET_COMPUTE_PORT);
+	ret = ioctl_set_compute_port(file_ctx, arg);
+	trace_mx_dma_ioctl_exit(file_ctx->mx_pdev->dev_id, MX_IOCTL_SET_COMPUTE_PORT, ret);
+	return ret;
 }
 
 long ioctl_to_device(struct mx_file_ctx *file_ctx, unsigned int cmd,

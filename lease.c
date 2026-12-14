@@ -1172,15 +1172,19 @@ long mx_lease_ioctl(struct mx_file_ctx *ctx, unsigned int cmd, unsigned long arg
 	}
 }
 
-int mx_lease_direct_begin(struct mx_file_ctx *ctx)
+int mx_lease_direct_begin(struct mx_file_ctx *ctx, bool mmap)
 {
-	struct mx_device_lease *lease = &ctx->mx_pdev->lease;
+	struct mx_pci_dev *mx_pdev = ctx->mx_pdev;
+	struct mx_device_lease *lease = &mx_pdev->lease;
 	bool admitted = false;
 	int ret;
 
+	down_read(&mx_pdev->compute_sem);
 	mutex_lock(&lease->lock);
 	if (lease->removed)
 		ret = -ENODEV;
+	else if (mmap && !mx_compute_mmap_allowed(&mx_pdev->compute))
+		ret = -EPERM;
 	else {
 		ret = mx_lease_sm_admit_direct(&lease->state, &ctx->lease,
 				lease->state_path_valid, &ctx->direct_count);
@@ -1193,6 +1197,9 @@ int mx_lease_direct_begin(struct mx_file_ctx *ctx)
 			mx_lease_sm_release_direct(&ctx->direct_count);
 	}
 	mutex_unlock(&lease->lock);
+	if (!ret)
+		atomic_inc(&mx_pdev->active_direct);
+	up_read(&mx_pdev->compute_sem);
 	return ret;
 }
 
@@ -1210,6 +1217,7 @@ void mx_lease_direct_end(struct mx_file_ctx *ctx)
 	}
 	mx_lease_sm_release_direct(&ctx->direct_count);
 	mutex_unlock(&lease->lock);
+	atomic_dec_return_release(&ctx->mx_pdev->active_direct);
 }
 
 int mx_lease_authorize_no_completion(struct mx_file_ctx *ctx)

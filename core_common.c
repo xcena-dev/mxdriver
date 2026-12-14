@@ -509,6 +509,7 @@ int mx_complete_handler(void *arg)
 
 		while (ops->is_popable(q)) {
 			popped_any = true;
+			info = (struct mx_completion_info){};
 			ops->pop_completion(q, &info);
 
 			WRITE_ONCE(q->lv_progress_jiffies, jiffies);
@@ -541,6 +542,7 @@ int mx_complete_handler(void *arg)
 
 			transfer->result = info.result;
 			transfer->status = info.status;
+			transfer->failed = info.failed;
 			complete(&transfer->done);
 			transfer_id_complete_unlock(id_flags);
 		}

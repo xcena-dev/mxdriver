@@ -98,6 +98,8 @@ static_assert(MX_V2_CQ_CONTROL(0xffff) == 0xf,
 static_assert(ADMIN_OPCODE_SET_PORT_INTERLEAVE == 4 &&
 	      MX_PORT_INTERLEAVE_NOTIFY == 1 && MX_PORT_INTERLEAVE_CONFIRM == 2,
 	      "FW admin opcode 4 takes kind 1 (Notify) or 2 (Confirm)");
+static_assert(ADMIN_OPCODE_SET_COMPUTE_PORT == 5 && ADMIN_OPCODE_QUERY_COMPUTE_PORT == 6,
+	      "FW admin opcodes 5 (set) and 6 (query) fit the 4-bit CQ opcode echo");
 
 static bool is_pushable(struct mx_queue_v2 *queue)
 {
@@ -213,6 +215,7 @@ static void v2_pop_completion(struct mx_queue *q, struct mx_completion_info *inf
 	info->id = cmpl.command_id;
 	info->result = cmpl.result;
 	info->status = 0;
+	info->failed = mx_v2_cq_failed(le16_to_cpu(cmpl.status));
 }
 
 static void v2_post_complete(struct mx_queue *q)
@@ -624,6 +627,28 @@ static int recover_mx_queue(struct mx_pci_dev *mx_pdev)
 	return 0;
 }
 
+static int set_compute_port(struct mx_pci_dev *mx_pdev, bool query, uint64_t *result)
+{
+	struct mx_queue_v2 *admin_queue = (struct mx_queue_v2 *)mx_pdev->admin_queue;
+	struct mx_command comm = {};
+	u8 control = 0;
+	int ret = 0;
+
+	if (!admin_queue)
+		return -EIO;
+
+	comm.opcode = query ? ADMIN_OPCODE_QUERY_COMPUTE_PORT : ADMIN_OPCODE_SET_COMPUTE_PORT;
+	mutex_lock(&mx_pdev->port_interleave_lock);
+	if (READ_ONCE(mx_pdev->protocol_poisoned))
+		ret = -EIO;
+	else if (!submit_sync_command(admin_queue, &comm, result, &control))
+		ret = READ_ONCE(admin_queue->admin_desynced) ? -ETIMEDOUT : -EBUSY;
+	mutex_unlock(&mx_pdev->port_interleave_lock);
+	if (ret)
+		return ret;
+	return mx_compute_control_status(control);
+}
+
 static int configure_io_queue(struct mx_pci_dev *mx_pdev)
 {
 	struct device *dev = &mx_pdev->pdev->dev;
@@ -756,6 +781,14 @@ static int init_mx_queue(struct mx_pci_dev *mx_pdev)
 		return ret;
 	}
 
+	down_write(&mx_pdev->compute_sem);
+	ret = mx_refresh_compute_role(mx_pdev);
+	ret = mx_compute_query_status(ret, READ_ONCE(mx_pdev->protocol_poisoned),
+				      &mx_pdev->compute);
+	up_write(&mx_pdev->compute_sem);
+	if (ret)
+		return ret;
+
 	ret = configure_io_queue(mx_pdev);
 	if (ret) {
 		pr_err("Failed to configure IO queue (err=%d)\n", ret);
@@ -803,6 +836,7 @@ void register_mx_ops_v2(struct mx_operations *ops)
 	ops->init_queue =  init_mx_queue;
 	ops->release_queue = release_mx_queue;
 	ops->recover_queue = recover_mx_queue;
+	ops->set_compute_port = set_compute_port;
 	ops->free_queue = free_mx_queue;
 	ops->create_command_sg = create_mx_command_sg;
 	ops->port_interleave = port_interleave;

@@ -7,6 +7,7 @@
 #include <linux/types.h>
 #else
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 typedef uint64_t u64;
 #endif
@@ -14,6 +15,14 @@ typedef uint64_t u64;
 #define MX_V2_CQ_CONTROL(status)	(((status) >> 6) & 0xf)
 #define MX_V2_CQ_CONTROL_DMA_SUCCESS	1
 #define MX_V2_CQ_CONTROL_COMMAND_ERROR	2
+
+static inline bool mx_v2_cq_failed(unsigned int status)
+{
+	unsigned int control = MX_V2_CQ_CONTROL(status);
+
+	/* INTENTIONAL: firmware without the CQ control field reports 0 on every completion. */
+	return control != 0 && control != MX_V2_CQ_CONTROL_DMA_SUCCESS;
+}
 
 enum {
 	MX_PORT_INTERLEAVE_REJECTED = 0,

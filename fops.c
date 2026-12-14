@@ -100,11 +100,13 @@ static long mxdma_device_ioctl(struct file *file, unsigned int cmd, unsigned lon
 
 	if (mx_lease_ioctl_cmd(cmd)) {
 		ret = mx_lease_ioctl(ctx, cmd, arg);
+	} else if (mx_ioctl_is_compute_port_cmd(cmd)) {
+		ret = mx_compute_port_ioctl(ctx, arg);
 	} else if (!mx_ioctl_is_direct_cmd(cmd)) {
 		pr_warn("unknown ioctl cmd(%u)\n", cmd);
 		ret = -EINVAL;
 	} else {
-		ret = mx_lease_direct_begin(ctx);
+		ret = mx_lease_direct_begin(ctx, false);
 		if (!ret) {
 			mx_prewake_handlers(mx_pdev);
 			ret = ioctl_to_device(ctx, cmd, arg);
@@ -136,7 +138,7 @@ static int mxdma_bar_mmap(struct file *file, struct vm_area_struct *vma)
 	if (ret)
 		return ret;
 
-	ret = mx_lease_direct_begin(ctx);
+	ret = mx_lease_direct_begin(ctx, true);
 	if (!ret) {
 		ret = mx_bar_mmap(mx_pdev, ctx, vma);
 		mx_lease_direct_end(ctx);

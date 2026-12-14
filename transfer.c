@@ -403,7 +403,7 @@ static void mx_transfer_destroy_sg(struct mx_pci_dev *mx_pdev, struct mx_transfe
 
 static ssize_t mx_transfer_teardown_done(struct mx_pci_dev *mx_pdev, struct mx_transfer *transfer)
 {
-	ssize_t size = transfer->size;
+	ssize_t size = transfer->failed ? -EIO : transfer->size;
 
 	mx_transfer_destroy_sg(mx_pdev, transfer);
 	return size;

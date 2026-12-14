@@ -120,8 +120,20 @@ search_re 'get_file\(ctx->slot_proof_file\)' lease.c
 search_re 'get_file\(ctx->lifetime_proof_file\)' lease.c
 search_re 'ctx->transfer_count' lease.c
 search_re 'ctx->direct_count' lease.c
-search_re 'mx_lease_direct_begin\(ctx\)' fops.c
+search_re 'mx_lease_direct_begin\(ctx, false\)' fops.c
+search_re 'mx_lease_direct_begin\(ctx, true\)' fops.c
 search_re 'mx_lease_direct_end\(ctx\)' fops.c
+direct_begin_block=$(sed -n '/^int mx_lease_direct_begin(/,/^}/p' lease.c)
+compute_sem_line=$(awk '/down_read\(&mx_pdev->compute_sem\)/ { print NR; exit }' <<<"$direct_begin_block")
+lease_lock_line=$(awk '/mutex_lock\(&lease->lock\)/ { print NR; exit }' <<<"$direct_begin_block")
+if [ -z "$compute_sem_line" ] || [ -z "$lease_lock_line" ] ||
+   [ "$compute_sem_line" -ge "$lease_lock_line" ] ||
+   ! grep -qF 'else if (mmap && !mx_compute_mmap_allowed(&mx_pdev->compute))' <<<"$direct_begin_block" ||
+   ! grep -A1 -F 'else if (mmap && !mx_compute_mmap_allowed(&mx_pdev->compute))' <<<"$direct_begin_block" | grep -qF 'ret = -EPERM;' ||
+   ! grep -qF 'atomic_inc(&mx_pdev->active_direct);' <<<"$direct_begin_block"; then
+    echo "a direct begin holds compute_sem before the lease lock, refuses a gated BAR mmap with -EPERM and counts itself active" >&2
+    exit 1
+fi
 search_re 'struct mx_file_ctx \*owner_ctx' mx_dma.h
 bar_mmap_block=$(sed -n '/^int mx_bar_mmap(/,/^}/p' core_common.c)
 grep -q 'mx_file_ctx_get(ctx)' <<<"$bar_mmap_block"
@@ -195,7 +207,7 @@ if ! grep -q 'admin_desynced' <<<"$completion_timeout_block" ||
     exit 1
 fi
 if search_lines 'cmpl(\.|->)status' core_v2.c | \
-    grep -Ev 'MX_V2_CQ_CONTROL\(le16_to_cpu\(cmpl(\.|->)status\)\)' | grep -q .; then
+    grep -Ev '(MX_V2_CQ_CONTROL|mx_v2_cq_failed)\(le16_to_cpu\(cmpl(\.|->)status\)\)' | grep -q .; then
     echo "a v2 completion status word echoes phase and opcode; read only its control field" >&2
     exit 1
 fi
@@ -204,8 +216,8 @@ if ! grep -qF '*control = MX_V2_CQ_CONTROL(le16_to_cpu(cmpl.status));' core_v2.c
     exit 1
 fi
 if grep -E 'submit_sync_command\(' core_v2.c | \
-    grep -Ev 'static bool submit_sync_command|, NULL\)|, payload, control\)' | grep -q .; then
-    echo "every v2 admin command but port_interleave ignores the completion control field" >&2
+    grep -Ev 'static bool submit_sync_command|, NULL\)|, payload, control\)|, result, &control\)' | grep -q .; then
+    echo "every v2 admin command but port_interleave and set_compute_port ignores the completion control field" >&2
     exit 1
 fi
 port_interleave_block=$(sed -n '/^static int port_interleave(/,/^}/p' core_v2.c)
@@ -222,7 +234,64 @@ if [ "$(grep -c ', payload, control)' core_v2.c)" -ne 1 ] ||
    ! grep -qF 'WRITE_ONCE(mx_pdev->port_interleave_result, answer);' \
        <<<"$port_interleave_send_block" ||
    ! grep -qF 'return ret ? ret : count;' <<<"$port_interleave_send_block"; then
-    echo "only port_interleave reads the control field, and the write returns the FW verdict" >&2
+    echo "port_interleave reads the control field, and the write returns the FW verdict" >&2
+    exit 1
+fi
+v2_pop_block=$(sed -n '/^static void v2_pop_completion(/,/^}/p' core_v2.c)
+teardown_done_block=$(sed -n '/^static ssize_t mx_transfer_teardown_done(/,/^}/p' transfer.c)
+complete_handler_block=$(sed -n '/^int mx_complete_handler(/,/^}/p' core_common.c)
+if ! grep -qF 'info->failed = mx_v2_cq_failed(le16_to_cpu(cmpl.status));' <<<"$v2_pop_block" ||
+   ! grep -B1 -F 'ops->pop_completion(q, &info);' <<<"$complete_handler_block" | grep -qF 'info = (struct mx_completion_info){};' ||
+   ! grep -qF 'transfer->failed = info.failed;' core_common.c ||
+   ! grep -qF 'transfer->failed ? -EIO : transfer->size' <<<"$teardown_done_block"; then
+    echo "every completion starts cleared, and a v2 control other than 0 or DmaSuccess fails its synchronous transfer with -EIO" >&2
+    exit 1
+fi
+pair_block=$(sed -n '/^int mx_pair_compute_ports(/,/^}/p' init.c)
+if ! grep -qF 'if (dev->compute.token && mx_compute_refresh_allowed(&dev->compute))' <<<"$pair_block" ||
+   ! grep -qF 'if (peer && mx_compute_refresh_allowed(&peer->compute))' <<<"$pair_block" ||
+   ! grep -qF 'if (mx_compute_settled(&dev->compute, &ret, result))' <<<"$pair_block" ||
+   ! grep -qF 'ret = mx_compute_apply_set(ret, *result, &dev->compute, &peer->compute, &refresh);' <<<"$pair_block" ||
+   [ "$(grep -A3 -F 'if (refresh) {' <<<"$pair_block" | grep -cE 'mx_refresh_or_hold\((dev|peer)\);')" -ne 2 ]; then
+    echo "mx_pair_compute_ports applies the pure pairing steps and re-queries both ports after a SET" >&2
+    exit 1
+fi
+refresh_role_block=$(sed -n '/^int mx_refresh_compute_role(/,/^}/p' init.c)
+refresh_or_hold_block=$(sed -n '/^static void mx_refresh_or_hold(/,/^}/p' init.c)
+drop_attachment_block=$(sed -n '/^static void mxdma_drop_attachment(/,/^}/p' init.c)
+if ! grep -A2 -F 'if (READ_ONCE(dev->protocol_poisoned)) {' <<<"$pair_block" | grep -qF 'ret = -EIO;' ||
+   [ "$(grep -cF 'if (READ_ONCE(dev->protocol_poisoned))' <<<"$pair_block")" -ne 2 ] ||
+   ! grep -A2 -F 'if (mx_compute_set_pending(dev->compute.token)) {' <<<"$pair_block" | grep -qF 'ret = -EAGAIN;' ||
+   ! grep -A1 -F 'if (ret == -ETIMEDOUT)' <<<"$pair_block" | grep -qF 'mx_compute_mark_set_pending(dev);' ||
+   ! grep -A1 -F 'if (!ret && dev->compute.mmap_held)' <<<"$pair_block" | grep -qF 'ret = -EAGAIN;' ||
+   ! grep -A1 -F 'if (!ret && mx_compute_set_pending(state.token))' <<<"$refresh_role_block" | grep -qF 'state.mmap_held = true;' ||
+   ! grep -A1 -F 'if (!ret && mx_compute_set_pending(dev->compute.token))' <<<"$refresh_or_hold_block" | grep -qF 'dev->compute.mmap_held = true;' ||
+   ! grep -qF 'mx_compute_clear_set_pending(mx_pdev);' <<<"$drop_attachment_block"; then
+    echo "a timed-out SET holds every port of its token, across rebinds and re-queries, until the sender is reclaimed" >&2
+    exit 1
+fi
+port_busy_block=$(sed -n '/^static bool mx_compute_port_busy(/,/^}/p' init.c)
+io_idle_block=$(sed -n '/^static bool mxdma_io_queue_idle(/,/^}/p' init.c)
+if ! grep -qF 'peer && (peer->compute.mmap_held ||' <<<"$pair_block" ||
+   ! grep -qF 'mx_compute_port_busy(dev) ||' <<<"$pair_block" ||
+   ! grep -qF 'mx_compute_port_busy(peer)));' <<<"$pair_block" ||
+   ! grep -A1 -F 'if (atomic_read_acquire(&dev->active_direct))' <<<"$port_busy_block" |
+       grep -qF 'return true;' ||
+   ! grep -qF 'mapped = dev->bar_map->count != 0;' <<<"$port_busy_block" ||
+   ! grep -qF 'return mapped || !mxdma_io_queue_idle(dev) ||' <<<"$port_busy_block" ||
+   ! grep -qF '(dev->io_queue && atomic_read(&dev->io_queue->lv_inflight));' <<<"$port_busy_block" ||
+   ! grep -qF 'sq_empty = list_empty(&queue->sq_list);' <<<"$io_idle_block" ||
+   ! grep -qF 'return sq_empty && atomic_read(&queue->wait_count) == 0 &&' <<<"$io_idle_block" ||
+   ! grep -qF 'atomic_read(&queue->zombie_wait_count) == 0;' <<<"$io_idle_block"; then
+    echo "a SET waits until neither port is held, in direct access, BAR-mapped or carrying queued I/O" >&2
+    exit 1
+fi
+set_compute_port_block=$(sed -n '/^static int set_compute_port(/,/^}/p' core_v2.c)
+if [ "$(grep -c ', result, &control)' core_v2.c)" -ne 1 ] ||
+   ! grep -qF 'submit_sync_command(admin_queue, &comm, result, &control)' \
+       <<<"$set_compute_port_block" ||
+   ! grep -qF 'return mx_compute_control_status(control);' <<<"$set_compute_port_block"; then
+    echo "set_compute_port reads the control field and maps it through mx_compute_control_status" >&2
     exit 1
 fi
 if ! grep -qF 'comm.opcode = ADMIN_OPCODE_SET_PORT_INTERLEAVE;' \

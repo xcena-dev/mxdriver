@@ -14,6 +14,8 @@ module_param(dev_mode, uint, 0444);
 
 static LIST_HEAD(mx_device_list_head);
 static DEFINE_MUTEX(mx_device_list_lock);
+static LIST_HEAD(mx_compute_pending_head);
+static DEFINE_MUTEX(mx_compute_pending_lock);
 
 static unsigned int cpu_latency_qos_us = PM_QOS_CPU_LATENCY_DEFAULT_VALUE;
 
@@ -563,9 +565,56 @@ static const struct attribute_group port_interleave_group = {
 	.is_visible = port_interleave_is_visible,
 };
 
+static ssize_t compute_role_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	static const char *const names[] = {
+		[MX_COMPUTE_UNPAIRED] = "unpaired",
+		[MX_COMPUTE_PRIMARY] = "primary",
+		[MX_COMPUTE_SECONDARY] = "secondary",
+		[MX_COMPUTE_UNKNOWN] = "unknown",
+	};
+	struct mx_pci_dev *mx_pdev = dev_get_drvdata(dev);
+
+	if (!mx_pdev)
+		return -ENODEV;
+	return sysfs_emit(buf, "%s\n", names[READ_ONCE(mx_pdev->compute.role)]);
+}
+static DEVICE_ATTR_RO(compute_role);
+
+static ssize_t compute_token_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct mx_pci_dev *mx_pdev = dev_get_drvdata(dev);
+
+	if (!mx_pdev)
+		return -ENODEV;
+	return sysfs_emit(buf, "%#llx\n", READ_ONCE(mx_pdev->compute.token));
+}
+static DEVICE_ATTR_RO(compute_token);
+
+static struct attribute *compute_attrs[] = {
+	&dev_attr_compute_role.attr,
+	&dev_attr_compute_token.attr,
+	NULL,
+};
+
+static umode_t compute_is_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct mx_pci_dev *mx_pdev = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return mx_pdev && mx_pdev->ops.set_compute_port ? attr->mode : 0;
+}
+
+static const struct attribute_group compute_group = {
+	.attrs = compute_attrs,
+	.is_visible = compute_is_visible,
+};
+
 static const struct attribute_group *mxdma_dev_groups[] = {
 	&liveness_group,
 	&port_interleave_group,
+	&compute_group,
 #ifdef MX_DMA_TEST_IRQ
 	&test_irq_group,
 #endif
@@ -713,6 +762,162 @@ static bool mxdma_io_queue_idle(struct mx_pci_dev *mx_pdev)
 	spin_unlock_irqrestore(&queue->sq_lock, flags);
 	return sq_empty && atomic_read(&queue->wait_count) == 0 &&
 	       atomic_read(&queue->zombie_wait_count) == 0;
+}
+
+static bool mx_compute_set_pending(u64 token)
+{
+	struct mx_pci_dev *port;
+	bool pending = false;
+
+	mutex_lock(&mx_compute_pending_lock);
+	list_for_each_entry(port, &mx_compute_pending_head, compute_pending_entry)
+		pending |= token && port->compute_pending_token == token;
+	mutex_unlock(&mx_compute_pending_lock);
+	return pending;
+}
+
+static void mx_compute_mark_set_pending(struct mx_pci_dev *dev)
+{
+	mutex_lock(&mx_compute_pending_lock);
+	dev->compute_pending_token = dev->compute.token;
+	if (list_empty(&dev->compute_pending_entry))
+		list_add_tail(&dev->compute_pending_entry, &mx_compute_pending_head);
+	mutex_unlock(&mx_compute_pending_lock);
+}
+
+static void mx_compute_clear_set_pending(struct mx_pci_dev *dev)
+{
+	mutex_lock(&mx_compute_pending_lock);
+	list_del_init(&dev->compute_pending_entry);
+	mutex_unlock(&mx_compute_pending_lock);
+}
+
+int mx_refresh_compute_role(struct mx_pci_dev *dev)
+{
+	struct mx_compute_state state = dev->compute;
+	u64 result;
+	int ret = dev->ops.set_compute_port(dev, true, &result);
+
+	if (!ret)
+		ret = mx_compute_decode(result, &state);
+	if (!ret && mx_compute_set_pending(state.token))
+		state.mmap_held = true;
+	if (!ret)
+		dev->compute = state;
+	return ret;
+}
+
+static void mx_refresh_or_hold(struct mx_pci_dev *dev)
+{
+	u64 result = 0;
+	int ret = dev->ops.set_compute_port(dev, true, &result);
+
+	ret = mx_compute_refresh(ret, result, &dev->compute);
+	if (!ret && mx_compute_set_pending(dev->compute.token))
+		dev->compute.mmap_held = true;
+	if (ret) {
+		dev_warn_ratelimited(&dev->pdev->dev,
+				     "compute role query failed: %d\n", ret);
+	}
+}
+
+static bool mx_compute_port_busy(struct mx_pci_dev *dev)
+{
+	bool mapped;
+
+	if (atomic_read_acquire(&dev->active_direct))
+		return true;
+	mutex_lock(&dev->bar_map->lock);
+	mapped = dev->bar_map->count != 0;
+	mutex_unlock(&dev->bar_map->lock);
+	return mapped || !mxdma_io_queue_idle(dev) ||
+	       (dev->io_queue && atomic_read(&dev->io_queue->lv_inflight));
+}
+
+static struct mx_pci_dev *mx_get_compute_peer(struct mx_pci_dev *dev, int *peers)
+{
+	u64 token = READ_ONCE(dev->compute.token);
+	struct mx_pci_dev *port, *peer = NULL;
+
+	*peers = 0;
+	mutex_lock(&mx_device_list_lock);
+	list_for_each_entry(port, &mx_device_list_head, registry_entry) {
+		if (port == dev || port->attach_error || !token ||
+		    READ_ONCE(port->compute.token) != token)
+			continue;
+		peer = port;
+		(*peers)++;
+	}
+	if (*peers == 1 && !percpu_ref_tryget_live(&peer->io_ref))
+		*peers = 0;
+	mutex_unlock(&mx_device_list_lock);
+	return *peers == 1 ? peer : NULL;
+}
+
+int mx_pair_compute_ports(struct mx_pci_dev *dev, u64 *result)
+{
+	struct mx_pci_dev *peer;
+	bool refresh;
+	int peers;
+	int ret;
+
+	if (READ_ONCE(dev->protocol_poisoned))
+		return -EIO;
+	if (!down_write_trylock(&dev->compute_sem))
+		return -EBUSY;
+	if (dev->compute.mmap_held && !dev->compute.token)
+		mx_refresh_or_hold(dev);
+	up_write(&dev->compute_sem);
+
+	peer = mx_get_compute_peer(dev, &peers);
+	if (!down_write_trylock(&dev->compute_sem)) {
+		ret = -EBUSY;
+		goto out_peer;
+	}
+	if (peer && !down_write_trylock(&peer->compute_sem)) {
+		ret = -EBUSY;
+		goto out_dev;
+	}
+	if (READ_ONCE(dev->protocol_poisoned)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (mx_compute_set_pending(dev->compute.token)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (dev->compute.token && mx_compute_refresh_allowed(&dev->compute))
+		mx_refresh_or_hold(dev);
+	if (peer && mx_compute_refresh_allowed(&peer->compute))
+		mx_refresh_or_hold(peer);
+	if (mx_compute_settled(&dev->compute, &ret, result))
+		goto out;
+	ret = mx_compute_pair_check(&dev->compute, peers,
+				    peer && (peer->compute.mmap_held ||
+					     mx_compute_port_busy(dev) ||
+					     mx_compute_port_busy(peer)));
+	if (ret)
+		goto out;
+
+	ret = dev->ops.set_compute_port(dev, false, result);
+	ret = mx_compute_apply_set(ret, *result, &dev->compute, &peer->compute, &refresh);
+	if (ret == -ETIMEDOUT)
+		mx_compute_mark_set_pending(dev);
+	if (refresh) {
+		mx_refresh_or_hold(dev);
+		mx_refresh_or_hold(peer);
+	}
+	if (!ret && dev->compute.mmap_held)
+		ret = -EAGAIN;
+out:
+	if (peer)
+		up_write(&peer->compute_sem);
+out_dev:
+	up_write(&dev->compute_sem);
+out_peer:
+	if (peer)
+		percpu_ref_put(&peer->io_ref);
+	return ret;
 }
 
 static bool mxdma_pci_permanently_gone(struct mx_pci_dev *mx_pdev)
@@ -943,6 +1148,9 @@ static int create_mx_pdev(struct pci_dev *pdev, int cxl_memdev_id,
 	*out_pdev = mx_pdev;
 
 	mx_lease_init(mx_pdev);
+	init_rwsem(&mx_pdev->compute_sem);
+	mx_pdev->compute.role = MX_COMPUTE_UNKNOWN;
+	atomic_set(&mx_pdev->active_direct, 0);
 	mx_event_init(mx_pdev);
 	mx_pdev->magic = MAGIC_DEVICE;
 	mx_pdev->pdev = pdev;
@@ -955,6 +1163,7 @@ static int create_mx_pdev(struct pci_dev *pdev, int cxl_memdev_id,
 	mx_pdev->port_interleave_result = MX_PORT_INTERLEAVE_RESULT_NONE;
 	mx_pdev->reserved_hio_qid = -1;
 	INIT_LIST_HEAD(&mx_pdev->registry_entry);
+	INIT_LIST_HEAD(&mx_pdev->compute_pending_entry);
 	INIT_LIST_HEAD(&mx_pdev->zombie_list);
 	spin_lock_init(&mx_pdev->zombie_lock);
 
@@ -1074,6 +1283,7 @@ static void mxdma_drop_attachment(struct mx_pci_dev *mx_pdev,
 	bool module_ref_held = mx_pdev->module_ref_held;
 	bool pci_ref_held = mx_pdev->pci_ref_held;
 
+	mx_compute_clear_set_pending(mx_pdev);
 	mx_pdev->module_ref_held = false;
 	mx_pdev->pci_ref_held = false;
 	mx_pdev_put(mx_pdev);
