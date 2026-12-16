@@ -42,6 +42,7 @@
 
 #include "include/uapi/mx_dma_lease.h"
 #include "lease_sm.h"
+#include "lease_proof.h"
 #include "port_interleave.h"
 
 #ifndef CONFIG_WO_CXL
@@ -233,18 +234,16 @@ struct mx_device_lease {
 struct mx_file_ctx {
 	unsigned long magic;
 	refcount_t refs;
+	// INTENTIONAL: Serialize ACQUIRE and proof replies on this open file.
+	struct mutex reply_lock;
 	struct mx_char_dev *mx_cdev;
 	struct mx_pci_dev *mx_pdev;
 	struct mx_lease_sm_holder lease;
-	struct file *slot_source_file;
-	struct file *slot_proof_file;
-	struct file *lifetime_source_file;
-	struct file *lifetime_proof_file;
-	u64 proof_lifetime_tag;
-	u32 proof_slot;
+	struct mx_lease_proof_ctx proofs;
 	u32 transfer_count;
 	u32 direct_count;
 	u32 bar_mapping_count;
+	bool proof_update_pending;
 	bool proofs_ever_bound;
 };
 

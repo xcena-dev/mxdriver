@@ -431,6 +431,34 @@ static void test_slot_domain_anchor_gate(void)
 			MX_LEASE_FAMILY_HUB, true, 0, 0, 0, false, false) == 0);
 }
 
+static void test_acquire_rollback(void)
+{
+	struct mx_lease_sm sm = {};
+	struct mx_lease_sm_holder holder = {};
+	u32 profile = MX_LEASE_PROFILE_HUB_PUBLISHER;
+	u32 phase;
+
+	assert(mx_lease_sm_acquire(&sm, &holder, profile) == 0);
+	mx_lease_sm_rollback_acquire(&sm, &holder, false, profile,
+				     holder.phase);
+	assert(holder.profile == MX_LEASE_PROFILE_NONE);
+	assert(mx_lease_sm_idle(&sm));
+
+	assert(mx_lease_sm_acquire(&sm, &holder, profile) == 0);
+	assert(mx_lease_sm_acquire(&sm, &holder, profile) == 0);
+	phase = holder.phase;
+	mx_lease_sm_rollback_acquire(&sm, &holder, true, profile, phase);
+	assert(holder.profile == profile && holder.phase == phase);
+	assert(sm.publishers == 1 && sm.family_holders == 1);
+
+	assert(mx_lease_sm_transition(&sm, &holder,
+				      MX_LEASE_TRANSITION_ACTIVATE_WORKLOAD,
+				      0, 0, 0, true) == 0);
+	mx_lease_sm_rollback_acquire(&sm, &holder, false, profile, phase);
+	assert(holder.phase == MX_LEASE_PHASE_WORKLOAD);
+	assert(sm.workloads == 1 && sm.family_holders == 1);
+}
+
 static void test_canonical_slot_lock_offsets(void)
 {
 	assert(MX_LEASE_SLOT_LIVENESS_OFFSET(1) == 3ULL);
@@ -445,6 +473,7 @@ int main(void)
 	test_all_cross_family_pairs();
 	test_overflow_and_defensive_edges();
 	test_release_is_idempotent();
+	test_acquire_rollback();
 	test_persistent_anchor_restart_contract();
 	test_deterministic_state_walk();
 	test_standalone_strict();

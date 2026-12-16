@@ -25,6 +25,7 @@ static int mxdma_device_open(struct inode *inode, struct file *file)
 	}
 	ctx->magic = MAGIC_FILE_CTX;
 	refcount_set(&ctx->refs, 1);
+	mutex_init(&ctx->reply_lock);
 	ctx->mx_cdev = mx_cdev;
 	ctx->mx_pdev = mx_cdev->mx_pdev;
 

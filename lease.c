@@ -113,12 +113,21 @@ void mx_lease_mark_removed(struct mx_pci_dev *mx_pdev)
 	mutex_unlock(&mx_pdev->lease.lock);
 }
 
+static void mx_lease_put_proofs(const struct mx_lease_proof_ctx *proofs)
+{
+	if (proofs->slot_source_file)
+		fput(proofs->slot_source_file);
+	if (proofs->slot_proof_file)
+		fput(proofs->slot_proof_file);
+	if (proofs->lifetime_source_file)
+		fput(proofs->lifetime_source_file);
+	if (proofs->lifetime_proof_file)
+		fput(proofs->lifetime_proof_file);
+}
+
 static void mx_file_ctx_free(struct mx_file_ctx *ctx)
 {
-	struct file *slot_source;
-	struct file *slot_proof;
-	struct file *lifetime_source;
-	struct file *lifetime_proof;
+	struct mx_lease_proof_ctx proofs = {};
 	struct mx_pci_dev *mx_pdev;
 
 	if (!ctx || !ctx->mx_pdev)
@@ -128,25 +137,10 @@ static void mx_file_ctx_free(struct mx_file_ctx *ctx)
 	WARN_ON_ONCE(ctx->transfer_count != 0 || ctx->direct_count != 0 ||
 		     ctx->bar_mapping_count != 0);
 	mx_lease_sm_release(&mx_pdev->lease.state, &ctx->lease);
-	slot_source = ctx->slot_source_file;
-	slot_proof = ctx->slot_proof_file;
-	lifetime_source = ctx->lifetime_source_file;
-	lifetime_proof = ctx->lifetime_proof_file;
-	ctx->slot_source_file = NULL;
-	ctx->slot_proof_file = NULL;
-	ctx->lifetime_source_file = NULL;
-	ctx->lifetime_proof_file = NULL;
-	ctx->proof_lifetime_tag = 0;
-	ctx->proof_slot = 0;
+	mx_lease_swap_proofs(&ctx->proofs, &proofs);
 	mutex_unlock(&mx_pdev->lease.lock);
-	if (slot_source)
-		fput(slot_source);
-	if (slot_proof)
-		fput(slot_proof);
-	if (lifetime_source)
-		fput(lifetime_source);
-	if (lifetime_proof)
-		fput(lifetime_proof);
+	mx_lease_put_proofs(&proofs);
+	mutex_destroy(&ctx->reply_lock);
 	ctx->magic = 0;
 	mx_pdev_put(mx_pdev);
 	kfree(ctx);
@@ -161,6 +155,27 @@ void mx_file_ctx_put(struct mx_file_ctx *ctx)
 {
 	if (ctx && refcount_dec_and_test(&ctx->refs))
 		mx_file_ctx_free(ctx);
+}
+
+static void mx_lease_pin_transfer_proofs(const struct mx_lease_proof_ctx *ctx,
+					 struct mx_transfer *transfer)
+{
+	if (ctx->slot_proof_file) {
+		get_file(ctx->slot_proof_file);
+		transfer->slot_proof_file = ctx->slot_proof_file;
+	}
+	if (ctx->lifetime_proof_file) {
+		get_file(ctx->lifetime_proof_file);
+		transfer->lifetime_proof_file = ctx->lifetime_proof_file;
+	}
+}
+
+static int mx_lease_validate_ctx_proofs(const struct mx_file_ctx *ctx)
+{
+	return mx_lease_sm_validate_proofs(ctx->lease.profile,
+					   ctx->proofs_ever_bound,
+					   !!ctx->proofs.slot_proof_file,
+					   !!ctx->proofs.lifetime_proof_file);
 }
 
 int mx_lease_transfer_get(struct mx_file_ctx *ctx, struct mx_transfer *transfer)
@@ -180,9 +195,7 @@ int mx_lease_transfer_get(struct mx_file_ctx *ctx, struct mx_transfer *transfer)
 		ret = -EACCES;
 		goto out;
 	}
-	ret = mx_lease_sm_validate_proofs(ctx->lease.profile,
-			ctx->proofs_ever_bound, !!ctx->slot_proof_file,
-			!!ctx->lifetime_proof_file);
+	ret = mx_lease_validate_ctx_proofs(ctx);
 	if (ret) {
 		goto out;
 	}
@@ -193,14 +206,7 @@ int mx_lease_transfer_get(struct mx_file_ctx *ctx, struct mx_transfer *transfer)
 
 	mx_file_ctx_get(ctx);
 	transfer->owner_ctx = ctx;
-	if (ctx->slot_proof_file) {
-		get_file(ctx->slot_proof_file);
-		transfer->slot_proof_file = ctx->slot_proof_file;
-	}
-	if (ctx->lifetime_proof_file) {
-		get_file(ctx->lifetime_proof_file);
-		transfer->lifetime_proof_file = ctx->lifetime_proof_file;
-	}
+	mx_lease_pin_transfer_proofs(&ctx->proofs, transfer);
 	ctx->transfer_count++;
 out:
 	mutex_unlock(&lease->lock);
@@ -300,9 +306,9 @@ static u64 mx_lease_holder_grants(const struct mx_file_ctx *ctx, bool anchored)
 		grants |= MX_LEASE_GRANT_COORDINATOR_PREPARED;
 	if (anchored)
 		grants |= MX_LEASE_GRANT_STATE_ANCHORED;
-	if (ctx->slot_proof_file)
+	if (ctx->proofs.slot_proof_file)
 		grants |= MX_LEASE_GRANT_SLOT_PROOF_BOUND;
-	if (ctx->lifetime_proof_file)
+	if (ctx->proofs.lifetime_proof_file)
 		grants |= MX_LEASE_GRANT_LIFETIME_PROOF_BOUND;
 	if (ctx->mx_pdev->lease.slot_domain_path_valid)
 		grants |= MX_LEASE_GRANT_SLOT_DOMAIN_ANCHORED;
@@ -354,9 +360,9 @@ static long mx_lease_acquire(struct mx_file_ctx *ctx, unsigned long arg)
 {
 	struct mx_lease_acquire req;
 	struct mx_device_lease *lease = &ctx->mx_pdev->lease;
-	struct mx_lease_sm_holder old_holder, new_holder;
 	struct file *state_file;
 	bool fresh_anchor = false;
+	bool already_held;
 	u32 requested_family;
 	u64 new_generation = 0;
 	long ret;
@@ -382,6 +388,7 @@ static long mx_lease_acquire(struct mx_file_ctx *ctx, unsigned long arg)
 			fput(state_file);
 		return -EINVAL;
 	}
+	mutex_lock(&ctx->reply_lock);
 	mutex_lock(&lease->lock);
 	if (lease->removed) {
 		ret = -ENODEV;
@@ -420,8 +427,7 @@ static long mx_lease_acquire(struct mx_file_ctx *ctx, unsigned long arg)
 			goto out_unlock;
 	}
 
-	old_holder = ctx->lease;
-	(void)old_holder;
+	already_held = ctx->lease.profile != MX_LEASE_PROFILE_NONE;
 	ret = mx_lease_sm_acquire(&lease->state, &ctx->lease, req.profile);
 	if (ret)
 		goto out_unlock;
@@ -436,18 +442,14 @@ static long mx_lease_acquire(struct mx_file_ctx *ctx, unsigned long arg)
 		lease->generation = mx_lease_next_generation(lease);
 	}
 	mx_lease_fill_acquire_locked(ctx, &req);
-	new_holder = ctx->lease;
 	new_generation = lease->generation;
 	mutex_unlock(&lease->lock);
 
-	if (!copy_to_user((void __user *)arg, &req, sizeof(req))) {
-		if (state_file)
-			fput(state_file);
-		return 0;
-	}
+	if (!copy_to_user((void __user *)arg, &req, sizeof(req)))
+		goto out_put;
 	mutex_lock(&lease->lock);
-	if (!memcmp(&ctx->lease, &new_holder, sizeof(new_holder)))
-		mx_lease_sm_release(&lease->state, &ctx->lease);
+	mx_lease_sm_rollback_acquire(&lease->state, &ctx->lease, already_held,
+				     req.profile, req.phase);
 	if (fresh_anchor && lease->state_path_valid &&
 	    lease->generation == new_generation &&
 	    lease->state_inode == file_inode(state_file) &&
@@ -465,11 +467,10 @@ static long mx_lease_acquire(struct mx_file_ctx *ctx, unsigned long arg)
 	ret = -EFAULT;
 out_unlock:
 	mutex_unlock(&lease->lock);
-	if (state_file)
-		fput(state_file);
-	if (ret)
-		return ret;
-	return 0;
+out_put:
+	mutex_unlock(&ctx->reply_lock);
+	fput(state_file);
+	return ret;
 }
 
 static long mx_lease_transition(struct mx_file_ctx *ctx, unsigned long arg)
@@ -791,50 +792,82 @@ static bool mx_lease_proof_request_matches(struct mx_file_ctx *ctx,
 	       lease->state_path_valid;
 }
 
+static int mx_lease_reply_proofs_locked(struct mx_file_ctx *ctx,
+					struct mx_lease_proofs *req,
+					unsigned long arg,
+					struct mx_lease_proof_ctx *next)
+{
+	struct mutex *lock = &ctx->mx_pdev->lease.lock;
+	int ret;
+
+	lockdep_assert_held(&ctx->reply_lock);
+	lockdep_assert_held(lock);
+	ctx->proof_update_pending = !!next;
+	mutex_unlock(lock);
+	ret = copy_to_user((void __user *)arg, req, sizeof(*req)) ? -EFAULT : 0;
+	mutex_lock(lock);
+	if (!ret && next) {
+		mx_lease_swap_proofs(&ctx->proofs, next);
+		if (req->operation == MX_LEASE_PROOF_BIND)
+			ctx->proofs_ever_bound = true;
+	}
+	ctx->proof_update_pending = false;
+	return ret;
+}
+
 static long mx_lease_bind_proofs(struct mx_file_ctx *ctx,
 				 struct mx_lease_proofs *req,
-				 unsigned long arg)
+				 unsigned long arg, u32 profile)
 {
 	struct mx_device_lease *lease = &ctx->mx_pdev->lease;
+	struct mx_lease_proof_ctx local = {
+		.slot = req->slot,
+		.lifetime_tag = req->reserved[0],
+	};
+	const struct mx_lease_proof_ctx *bound = &ctx->proofs;
+	struct file *bound_lifetime;
 	struct file *slot_file = NULL;
-	struct file *slot_lock_file = NULL;
 	struct file *lifetime_file = NULL;
-	struct file *lifetime_lock_file = NULL;
 	struct inode *slot_inode = NULL;
 	struct inode *lifetime_inode = NULL;
 	bool same_binding;
-	bool committed = false;
 	const bool lifetime_ofd = req->reserved[0] != 0;
 	const u32 lifetime_slot = req->reserved[0] & MX_LEASE_MAX_WORKLOAD_SLOT;
 	long ret = 0;
 
-	if (ctx->lease.profile == MX_LEASE_PROFILE_HUB_WORKLOAD ||
-	    ctx->lease.profile == MX_LEASE_PROFILE_COORDINATOR_CONTROL) {
-		bool control = ctx->lease.profile == MX_LEASE_PROFILE_COORDINATOR_CONTROL;
+	if (profile == MX_LEASE_PROFILE_HUB_WORKLOAD ||
+	    profile == MX_LEASE_PROFILE_COORDINATOR_CONTROL) {
+		bool control = profile == MX_LEASE_PROFILE_COORDINATOR_CONTROL;
 
 		if (control && req->lifetime_fd != -1) {
 			ret = -EINVAL;
 			goto out_files;
 		}
 		slot_file = fget(req->slot_fd);
+		local.slot_source_file = slot_file;
 		if (!mx_lease_valid_slot_proof(slot_file, req->slot, control)) {
 			ret = -EINVAL;
 			goto out_files;
 		}
 		if (req->lifetime_fd >= 0) {
 			lifetime_file = fget(req->lifetime_fd);
+			local.lifetime_proof_file = lifetime_file;
 			if (!mx_lease_valid_lifetime_proof(lifetime_file)) {
 				ret = -EINVAL;
 				goto out_files;
 			}
 		}
-	} else if (ctx->lease.profile == MX_LEASE_PROFILE_STANDALONE_WORKLOAD ||
-		   ctx->lease.profile == MX_LEASE_PROFILE_COORDINATOR_WORKLOAD) {
+	} else if (profile == MX_LEASE_PROFILE_STANDALONE_WORKLOAD ||
+		   profile == MX_LEASE_PROFILE_COORDINATOR_WORKLOAD) {
 		if (req->slot_fd != -1 || req->slot != 0) {
 			ret = -EINVAL;
 			goto out_files;
 		}
 		lifetime_file = fget(req->lifetime_fd);
+		if (lifetime_ofd)
+			local.lifetime_source_file = lifetime_file;
+		else
+			local.lifetime_proof_file = lifetime_file;
 		if (lifetime_ofd ? !mx_lease_valid_workload_ofd(lifetime_file, lifetime_slot) :
 				   !mx_lease_valid_lifetime_proof(lifetime_file)) {
 			ret = -EINVAL;
@@ -859,12 +892,14 @@ static long mx_lease_bind_proofs(struct mx_file_ctx *ctx,
 		goto out_unlock;
 	}
 
-	same_binding = ctx->slot_source_file == slot_file &&
-		       (lifetime_ofd ? ctx->lifetime_source_file : ctx->lifetime_proof_file) == lifetime_file &&
-		       ctx->proof_slot == req->slot &&
-		       ctx->proof_lifetime_tag == req->reserved[0];
-	if ((ctx->slot_source_file || ctx->slot_proof_file ||
-	     ctx->lifetime_proof_file) && !same_binding) {
+	bound_lifetime = lifetime_ofd ? bound->lifetime_source_file :
+					bound->lifetime_proof_file;
+	same_binding = bound->slot_source_file == slot_file &&
+		       bound_lifetime == lifetime_file &&
+		       bound->slot == req->slot &&
+		       bound->lifetime_tag == req->reserved[0];
+	if ((bound->slot_proof_file || bound->lifetime_proof_file) &&
+	    !same_binding) {
 		ret = -EALREADY;
 		goto out_unlock;
 	}
@@ -877,15 +912,14 @@ static long mx_lease_bind_proofs(struct mx_file_ctx *ctx,
 			ret = -EXDEV;
 			goto out_unlock;
 		}
-	}
-	if (!same_binding && slot_file) {
 		ret = mx_lease_slot_identity_held(slot_file, req->slot);
 		if (ret)
 			goto out_unlock;
-		slot_lock_file = mx_lease_pin_slot_ofd_lock(slot_file, req->slot);
-		if (IS_ERR(slot_lock_file)) {
-			ret = PTR_ERR(slot_lock_file);
-			slot_lock_file = NULL;
+		local.slot_proof_file =
+			mx_lease_pin_slot_ofd_lock(slot_file, req->slot);
+		if (IS_ERR(local.slot_proof_file)) {
+			ret = PTR_ERR(local.slot_proof_file);
+			local.slot_proof_file = NULL;
 			goto out_unlock;
 		}
 	}
@@ -897,11 +931,13 @@ static long mx_lease_bind_proofs(struct mx_file_ctx *ctx,
 		if (!same_binding) {
 			const loff_t offset = MX_LEASE_WORKLOAD_LIVENESS_OFFSET(lifetime_slot);
 
-			lifetime_lock_file = mx_lease_clone_with_ofd_lock(lifetime_file,
-						F_RDLCK, offset, offset);
-			if (IS_ERR(lifetime_lock_file)) {
-				ret = PTR_ERR(lifetime_lock_file);
-				lifetime_lock_file = NULL;
+			local.lifetime_proof_file =
+				mx_lease_clone_with_ofd_lock(lifetime_file,
+							     F_RDLCK, offset,
+							     offset);
+			if (IS_ERR(local.lifetime_proof_file)) {
+				ret = PTR_ERR(local.lifetime_proof_file);
+				local.lifetime_proof_file = NULL;
 				goto out_unlock;
 			}
 		}
@@ -917,60 +953,12 @@ static long mx_lease_bind_proofs(struct mx_file_ctx *ctx,
 	req->lifetime_dev = lifetime_inode ?
 		new_encode_dev(lifetime_inode->i_sb->s_dev) : 0;
 	req->lifetime_ino = lifetime_inode ? lifetime_inode->i_ino : 0;
-	if (!same_binding) {
-		ctx->slot_source_file = slot_file;
-		ctx->slot_proof_file = slot_lock_file;
-		ctx->lifetime_source_file = lifetime_ofd ? lifetime_file : NULL;
-		ctx->lifetime_proof_file = lifetime_ofd ? lifetime_lock_file : lifetime_file;
-		ctx->proof_lifetime_tag = req->reserved[0];
-		ctx->proof_slot = req->slot;
-		ctx->proofs_ever_bound = true;
-		committed = true;
-	}
-	mutex_unlock(&lease->lock);
-
-	if (!copy_to_user((void __user *)arg, req, sizeof(*req))) {
-		if (committed) {
-			slot_file = NULL;
-			slot_lock_file = NULL;
-			lifetime_file = NULL;
-			lifetime_lock_file = NULL;
-		}
-		goto out_files;
-	}
-	ret = -EFAULT;
-	if (committed) {
-		mutex_lock(&lease->lock);
-		if (ctx->slot_source_file == slot_file &&
-		    ctx->slot_proof_file == slot_lock_file &&
-		    ctx->lifetime_source_file == (lifetime_ofd ? lifetime_file : NULL) &&
-		    ctx->lifetime_proof_file == (lifetime_ofd ? lifetime_lock_file : lifetime_file)) {
-			ctx->slot_source_file = NULL;
-			ctx->slot_proof_file = NULL;
-			ctx->lifetime_source_file = NULL;
-			ctx->lifetime_proof_file = NULL;
-			ctx->proof_lifetime_tag = 0;
-			ctx->proof_slot = 0;
-		} else {
-			slot_file = NULL;
-			slot_lock_file = NULL;
-			lifetime_file = NULL;
-			lifetime_lock_file = NULL;
-		}
-		mutex_unlock(&lease->lock);
-	}
-	goto out_files;
+	ret = mx_lease_reply_proofs_locked(ctx, req, arg,
+					   same_binding ? NULL : &local);
 out_unlock:
 	mutex_unlock(&lease->lock);
 out_files:
-	if (slot_file)
-		fput(slot_file);
-	if (slot_lock_file)
-		fput(slot_lock_file);
-	if (lifetime_file)
-		fput(lifetime_file);
-	if (lifetime_lock_file)
-		fput(lifetime_lock_file);
+	mx_lease_put_proofs(&local);
 	return ret;
 }
 
@@ -979,12 +967,8 @@ static long mx_lease_unbind_proofs(struct mx_file_ctx *ctx,
 				   unsigned long arg)
 {
 	struct mx_device_lease *lease = &ctx->mx_pdev->lease;
-	struct file *slot_source = NULL;
-	struct file *slot_proof = NULL;
-	struct file *lifetime_file = NULL;
-	struct file *lifetime_source = NULL;
-	u64 old_tag = 0;
-	u32 old_slot = 0;
+	struct mx_lease_proof_ctx detached = {};
+	bool bound;
 	long ret = 0;
 
 	if (req->slot_fd != -1 || req->lifetime_fd != -1)
@@ -1001,15 +985,15 @@ static long mx_lease_unbind_proofs(struct mx_file_ctx *ctx,
 		ret = -EPERM;
 		goto out_unlock;
 	}
-	if (ctx->slot_proof_file && req->slot != ctx->proof_slot) {
+	if (ctx->proofs.slot_proof_file && req->slot != ctx->proofs.slot) {
 		ret = -ESTALE;
 		goto out_unlock;
 	}
-	if (!ctx->slot_proof_file && req->slot != 0) {
+	if (!ctx->proofs.slot_proof_file && req->slot != 0) {
 		ret = -EINVAL;
 		goto out_unlock;
 	}
-	if (req->reserved[0] != ctx->proof_lifetime_tag) {
+	if (req->reserved[0] != ctx->proofs.lifetime_tag) {
 		ret = -ESTALE;
 		goto out_unlock;
 	}
@@ -1025,57 +1009,22 @@ static long mx_lease_unbind_proofs(struct mx_file_ctx *ctx,
 	req->slot_ino = 0;
 	req->lifetime_dev = 0;
 	req->lifetime_ino = 0;
-	slot_source = ctx->slot_source_file;
-	slot_proof = ctx->slot_proof_file;
-	lifetime_file = ctx->lifetime_proof_file;
-	lifetime_source = ctx->lifetime_source_file;
-	old_tag = ctx->proof_lifetime_tag;
-	old_slot = ctx->proof_slot;
-	ctx->slot_source_file = NULL;
-	ctx->slot_proof_file = NULL;
-	ctx->lifetime_proof_file = NULL;
-	ctx->lifetime_source_file = NULL;
-	ctx->proof_lifetime_tag = 0;
-	ctx->proof_slot = 0;
-	mutex_unlock(&lease->lock);
-
-	if (copy_to_user((void __user *)arg, req, sizeof(*req))) {
-		ret = -EFAULT;
-		mutex_lock(&lease->lock);
-		if (!ctx->slot_source_file && !ctx->slot_proof_file &&
-		    !ctx->lifetime_proof_file && !ctx->lifetime_source_file) {
-			ctx->slot_source_file = slot_source;
-			ctx->slot_proof_file = slot_proof;
-			ctx->lifetime_proof_file = lifetime_file;
-			ctx->lifetime_source_file = lifetime_source;
-			ctx->proof_lifetime_tag = old_tag;
-			ctx->proof_slot = old_slot;
-			slot_source = NULL;
-			slot_proof = NULL;
-			lifetime_file = NULL;
-			lifetime_source = NULL;
-		}
-		mutex_unlock(&lease->lock);
-	}
-	goto out_put;
+	bound = ctx->proofs.slot_proof_file || ctx->proofs.lifetime_proof_file;
+	ret = mx_lease_reply_proofs_locked(ctx, req, arg,
+					   bound ? &detached : NULL);
 out_unlock:
 	mutex_unlock(&lease->lock);
-out_put:
-	if (slot_source)
-		fput(slot_source);
-	if (slot_proof)
-		fput(slot_proof);
-	if (lifetime_file)
-		fput(lifetime_file);
-	if (lifetime_source)
-		fput(lifetime_source);
+	mx_lease_put_proofs(&detached);
 	return ret;
 }
 
 static long mx_lease_workload_proofs(struct mx_file_ctx *ctx,
 				      unsigned long arg)
 {
+	struct mx_device_lease *lease = &ctx->mx_pdev->lease;
 	struct mx_lease_proofs req;
+	u32 profile;
+	long ret;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
@@ -1084,13 +1033,21 @@ static long mx_lease_workload_proofs(struct mx_file_ctx *ctx,
 	    req.operation == MX_LEASE_PROOF_NONE ||
 	    req.operation > MX_LEASE_PROOF_MAX || req.grants || req.slot_dev ||
 	    req.slot_ino || req.lifetime_dev || req.lifetime_ino ||
-	    !mx_lease_sm_valid_lifetime_tag(ctx->lease.profile, req.reserved[0]) ||
 	    req.reserved[1] || req.reserved[2])
 		return -EINVAL;
 
-	if (req.operation == MX_LEASE_PROOF_BIND)
-		return mx_lease_bind_proofs(ctx, &req, arg);
-	return mx_lease_unbind_proofs(ctx, &req, arg);
+	mutex_lock(&ctx->reply_lock);
+	mutex_lock(&lease->lock);
+	profile = ctx->lease.profile;
+	mutex_unlock(&lease->lock);
+	if (!mx_lease_sm_valid_lifetime_tag(profile, req.reserved[0]))
+		ret = -EINVAL;
+	else if (req.operation == MX_LEASE_PROOF_BIND)
+		ret = mx_lease_bind_proofs(ctx, &req, arg, profile);
+	else
+		ret = mx_lease_unbind_proofs(ctx, &req, arg);
+	mutex_unlock(&ctx->reply_lock);
+	return ret;
 }
 
 static long mx_lease_query(struct mx_file_ctx *ctx, unsigned long arg)
@@ -1185,14 +1142,14 @@ int mx_lease_direct_begin(struct mx_file_ctx *ctx, bool mmap)
 		ret = -ENODEV;
 	else if (mmap && !mx_compute_mmap_allowed(&mx_pdev->compute))
 		ret = -EPERM;
+	else if (ctx->proof_update_pending)
+		ret = -EBUSY;
 	else {
 		ret = mx_lease_sm_admit_direct(&lease->state, &ctx->lease,
 				lease->state_path_valid, &ctx->direct_count);
 		admitted = !ret;
 		if (!ret)
-			ret = mx_lease_sm_validate_proofs(ctx->lease.profile,
-					ctx->proofs_ever_bound, !!ctx->slot_proof_file,
-					!!ctx->lifetime_proof_file);
+			ret = mx_lease_validate_ctx_proofs(ctx);
 		if (ret && admitted)
 			mx_lease_sm_release_direct(&ctx->direct_count);
 	}

@@ -40,6 +40,7 @@ test-lease:
 	$(CC) -std=c11 -Wall -Wextra -Werror -I$(PWD) -I$(PWD)/include/uapi \
 		tests/coordinator_lease_state_test.c -o /tmp/mx_coordinator_lease_state_test
 	/tmp/mx_coordinator_lease_state_test
+	CC="$(CC)" sh tests/run-lease-ioctl.sh
 test-ofd:
 	$(CC) -std=c11 -Wall -Wextra -Werror -I$(PWD) -I$(PWD)/include/uapi \
 		tests/lease_ofd_lifetime_test.c -o /tmp/mx_lease_ofd_lifetime_test

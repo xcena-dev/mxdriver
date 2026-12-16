@@ -265,6 +265,16 @@ static inline void mx_lease_sm_release(struct mx_lease_sm *sm,
 	holder->phase = MX_LEASE_PHASE_NONE;
 }
 
+static inline void
+mx_lease_sm_rollback_acquire(struct mx_lease_sm *sm,
+			     struct mx_lease_sm_holder *holder,
+			     bool already_held, u32 profile, u32 phase)
+{
+	if (!already_held && holder->profile == profile &&
+	    holder->phase == phase)
+		mx_lease_sm_release(sm, holder);
+}
+
 static inline int mx_lease_sm_authorize_direct(struct mx_lease_sm *sm,
 					       struct mx_lease_sm_holder *holder)
 {
