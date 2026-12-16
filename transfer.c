@@ -414,6 +414,20 @@ static void mx_transfer_teardown_recovered(struct mx_pci_dev *mx_pdev, struct mx
 	mx_transfer_destroy_sg(mx_pdev, transfer);
 }
 
+static void mx_transfer_defer_reclaim(struct mx_pci_dev *mx_pdev,
+				      struct mx_transfer *transfer)
+{
+	unsigned long flags;
+
+	WRITE_ONCE(transfer->is_zombie, true);
+	transfer->zombie_timestamp = jiffies;
+	atomic_inc(&mx_pdev->io_queue->zombie_wait_count);
+
+	spin_lock_irqsave(&mx_pdev->zombie_lock, flags);
+	list_add_tail(&transfer->zombie_entry, &mx_pdev->zombie_list);
+	spin_unlock_irqrestore(&mx_pdev->zombie_lock, flags);
+}
+
 static ssize_t mx_transfer_wait(struct mx_pci_dev *mx_pdev, struct mx_transfer *transfer)
 {
 	long left_time;
@@ -456,7 +470,6 @@ static ssize_t mx_transfer_wait(struct mx_pci_dev *mx_pdev, struct mx_transfer *
 	}
 
 	{
-		unsigned long flags;
 		bool dead = lv_on &&
 			    atomic_read(&mx_pdev->io_queue->lv_health) == MX_LIVENESS_DEAD;
 		ssize_t fail_ret = dead ? -EIO : (left_time == 0 ? -ETIMEDOUT : -EINTR);
@@ -492,14 +505,7 @@ static ssize_t mx_transfer_wait(struct mx_pci_dev *mx_pdev, struct mx_transfer *
 					transfer->id);
 		}
 
-		WRITE_ONCE(transfer->is_zombie, true);
-		transfer->zombie_timestamp = jiffies;
-		atomic_inc(&mx_pdev->io_queue->zombie_wait_count);
-
-		spin_lock_irqsave(&mx_pdev->zombie_lock, flags);
-		list_add_tail(&transfer->zombie_entry, &mx_pdev->zombie_list);
-		spin_unlock_irqrestore(&mx_pdev->zombie_lock, flags);
-
+		mx_transfer_defer_reclaim(mx_pdev, transfer);
 		ret = fail_ret;
 		state = MX_DMA_WAIT_ZOMBIE;
 		goto out;
@@ -787,7 +793,6 @@ long submit_passthru_command(struct mx_file_ctx *ctx, int subopcode,
 	left_time = wait_for_completion_interruptible_timeout(&transfer->done, msecs_to_jiffies(wait_ms));
 
 	if (left_time <= 0) {
-		unsigned long flags;
 		long ret = (left_time == 0) ? -ETIMEDOUT : -EINTR;
 
 		if (left_time == 0)
@@ -801,13 +806,7 @@ long submit_passthru_command(struct mx_file_ctx *ctx, int subopcode,
 			return ret;
 		}
 
-		WRITE_ONCE(transfer->is_zombie, true);
-		transfer->zombie_timestamp = jiffies;
-		atomic_inc(&mx_pdev->io_queue->zombie_wait_count);
-
-		spin_lock_irqsave(&mx_pdev->zombie_lock, flags);
-		list_add_tail(&transfer->zombie_entry, &mx_pdev->zombie_list);
-		spin_unlock_irqrestore(&mx_pdev->zombie_lock, flags);
+		mx_transfer_defer_reclaim(mx_pdev, transfer);
 		return ret;
 	}
 
